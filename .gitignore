@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+ps54.db
+.env
+venv/
+.github/
+guardModernizeDelegation.mjs
+sendTelemetry.*
+telemetrySender.path
