@@ -455,10 +455,23 @@ async def get_weather(latitude: float = 19.076, longitude: float = 72.8777):
         "longitude": longitude,
         "current": "temperature_2m,precipitation,rain,weather_code",
     }
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.get(url, params=params)
-        resp.raise_for_status()
-        data = resp.json()
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(url, params=params)
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception:
+        return WeatherResponse(
+            latitude=latitude,
+            longitude=longitude,
+            temperature_c=None,
+            rainfall_mm=None,
+            rain_mm=None,
+            weather_code=None,
+            condition="Weather unavailable",
+            flood_alert=False,
+        )
 
     current = data.get("current", {})
     weather_code = current.get("weather_code")
