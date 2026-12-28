@@ -2,14 +2,17 @@ import os
 import io
 import csv
 import re
+import math
+from pathlib import Path
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File
+from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, DateTime, Text, func
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, DateTime, Text, Boolean, func
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session, relationship
 from pydantic import BaseModel
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 import uvicorn
 
@@ -61,6 +64,13 @@ class Complaint(Base):
     image_url = Column(String, nullable=True)
     status = Column(String, default="pending")
     created_at = Column(DateTime, default=datetime.utcnow)
+    area_verified = Column(Boolean, default=False)
+    verification_score = Column(Float, nullable=True)
+    nearest_bin_id = Column(Integer, nullable=True)
+    nearest_bin_distance_km = Column(Float, nullable=True)
+    exif_latitude = Column(Float, nullable=True)
+    exif_longitude = Column(Float, nullable=True)
+    verification_note = Column(String, nullable=True)
 
 class Vehicle(Base):
     __tablename__ = "vehicles"
@@ -150,10 +160,23 @@ class ComplaintCreate(BaseModel):
 class ComplaintStatusUpdate(BaseModel):
     status: str
 
-class ComplaintOut(ComplaintCreate):
+class ComplaintOut(BaseModel):
     id: int
+    citizen_name: str
+    category: str
+    description: str
+    latitude: float
+    longitude: float
+    image_url: Optional[str] = None
     status: str
     created_at: datetime
+    area_verified: Optional[bool] = False
+    verification_score: Optional[float] = None
+    nearest_bin_id: Optional[int] = None
+    nearest_bin_distance_km: Optional[float] = None
+    exif_latitude: Optional[float] = None
+    exif_longitude: Optional[float] = None
+    verification_note: Optional[str] = None
     model_config = {"from_attributes": True}
 
 class VehicleCreate(BaseModel):
@@ -231,6 +254,18 @@ class WardPredictionOut(BaseModel):
     created_at: datetime
     model_config = {"from_attributes": True}
 
+class DaysToFullOut(BaseModel):
+    bin_id: int
+    location: str
+    current_fill_level: int
+    remaining_fill_percent: float
+    estimated_daily_fill_percent: float
+    estimated_days_to_full: float
+    estimated_hours_to_full: float
+    method: str
+    used_iot_sensor: bool
+    notes: str
+
 # ---------- WEBSOCKET MANAGER ----------
 class ConnectionManager:
     def __init__(self):
@@ -255,6 +290,10 @@ manager = ConnectionManager()
 
 app = FastAPI()
 
+UPLOAD_DIR = Path("uploads")
+UPLOAD_DIR.mkdir(exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -269,6 +308,198 @@ def get_db():
         yield db
     finally:
         db.close()
+
+# ---------- HELPER FUNCTIONS ----------
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    R = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+    return 2 * R * math.asin(math.sqrt(a))
+
+def extract_exif_gps(file_bytes: bytes):
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(file_bytes))
+        exif = img.getexif()
+        if not exif:
+            return None, None
+        gps_info = exif.get_ifd(0x8825)
+        if not gps_info:
+            return None, None
+        def to_deg(vals):
+            d, m, s = [float(v) for v in vals]
+            return d + (m / 60.0) + (s / 3600.0)
+        lat_vals = gps_info.get(2)
+        lat_ref = gps_info.get(1)
+        lon_vals = gps_info.get(4)
+        lon_ref = gps_info.get(3)
+        if not lat_vals or not lon_vals:
+            return None, None
+        lat = to_deg(lat_vals)
+        lon = to_deg(lon_vals)
+        if lat_ref in ("S", "s"):
+            lat = -lat
+        if lon_ref in ("W", "w"):
+            lon = -lon
+        return round(lat, 6), round(lon, 6)
+    except Exception:
+        return None, None
+
+def verify_area_logic(db: Session, latitude: float, longitude: float, exif_lat: Optional[float] = None, exif_lon: Optional[float] = None):
+    notes = []
+    score = 0.0
+
+    in_bounds = (18.80 <= latitude <= 19.35) and (72.70 <= longitude <= 73.10)
+    if in_bounds:
+        score += 30
+        notes.append("GPS within municipal region")
+    else:
+        notes.append("GPS outside usual municipal bounds")
+
+    bins = db.query(Bin).all()
+    nearest_bin = None
+    nearest_dist = None
+    if bins:
+        for b in bins:
+            d = haversine_km(latitude, longitude, b.latitude, b.longitude)
+            if nearest_dist is None or d < nearest_dist:
+                nearest_dist = d
+                nearest_bin = b
+        if nearest_dist <= 0.5:
+            score += 30
+            notes.append(f"Near known bin #{nearest_bin.id} ({nearest_dist:.3f} km)")
+        elif nearest_dist <= 2.0:
+            score += 15
+            notes.append(f"Moderately near bin #{nearest_bin.id} ({nearest_dist:.3f} km)")
+        else:
+            notes.append(f"Far from known bins ({nearest_dist:.2f} km)")
+
+    cutoff = datetime.utcnow() - timedelta(hours=24)
+    recent = db.query(Complaint).filter(Complaint.created_at >= cutoff).all()
+    dup_found = False
+    for c in recent:
+        if haversine_km(latitude, longitude, c.latitude, c.longitude) <= 0.1:
+            dup_found = True
+            break
+    if dup_found:
+        notes.append("Similar complaint already reported nearby in last 24h")
+    else:
+        score += 20
+        notes.append("No nearby duplicate complaint")
+
+    if exif_lat is not None and exif_lon is not None:
+        diff_km = haversine_km(latitude, longitude, exif_lat, exif_lon)
+        if diff_km <= 0.5:
+            score += 20
+            notes.append(f"EXIF GPS matches clicked location ({diff_km:.3f} km)")
+        else:
+            notes.append(f"EXIF GPS differs from clicked location by {diff_km:.2f} km")
+    else:
+        score += 10
+        notes.append("No EXIF GPS in image; verified via clicked GPS")
+
+    verified = score >= 60.0 and in_bounds
+    return {
+        "area_verified": verified,
+        "verification_score": round(min(score, 100.0), 2),
+        "nearest_bin_id": nearest_bin.id if nearest_bin else None,
+        "nearest_bin_distance_km": round(nearest_dist, 3) if nearest_dist is not None else None,
+        "note": "; ".join(notes),
+    }
+
+def compute_days_to_full(db: Session, bin_obj: Bin) -> DaysToFullOut:
+    fill = max(0, min(100, int(bin_obj.fill_level or 0)))
+    remaining = max(0.0, 100.0 - float(fill))
+    if remaining == 0:
+        return DaysToFullOut(
+            bin_id=bin_obj.id,
+            location=bin_obj.location,
+            current_fill_level=fill,
+            remaining_fill_percent=0.0,
+            estimated_daily_fill_percent=0.0,
+            estimated_days_to_full=0.0,
+            estimated_hours_to_full=0.0,
+            method="already_full",
+            used_iot_sensor=False,
+            notes="Bin is already at 100% capacity",
+        )
+
+    readings = db.query(SensorReading).filter(SensorReading.bin_id == bin_obj.id).order_by(SensorReading.recorded_at.asc()).all()
+    if len(readings) >= 2:
+        first, last = readings[0], readings[-1]
+        dt_days = (last.recorded_at - first.recorded_at).total_seconds() / 86400.0
+        if dt_days > 0.001:
+            rate = (float(last.fill_level) - float(first.fill_level)) / dt_days
+            if rate > 0:
+                days = remaining / rate
+                return DaysToFullOut(
+                    bin_id=bin_obj.id,
+                    location=bin_obj.location,
+                    current_fill_level=fill,
+                    remaining_fill_percent=round(remaining, 2),
+                    estimated_daily_fill_percent=round(rate, 2),
+                    estimated_days_to_full=round(days, 2),
+                    estimated_hours_to_full=round(days * 24.0, 1),
+                    method="iot_sensor_trend",
+                    used_iot_sensor=True,
+                    notes="Calculated from recent sensor reading trend",
+                )
+
+    last_collection = db.query(CollectionRecord).filter(CollectionRecord.bin_id == bin_obj.id).order_by(CollectionRecord.collected_at.desc()).first()
+    if last_collection and last_collection.collected_at:
+        hours_since = max(1.0, (datetime.utcnow() - last_collection.collected_at).total_seconds() / 3600.0)
+        days_since = hours_since / 24.0
+        if fill > 0:
+            daily_rate = float(fill) / days_since
+            daily_rate = max(5.0, min(daily_rate, 40.0))
+        else:
+            daily_rate = 15.0
+        days = remaining / daily_rate
+        return DaysToFullOut(
+            bin_id=bin_obj.id,
+            location=bin_obj.location,
+            current_fill_level=fill,
+            remaining_fill_percent=round(remaining, 2),
+            estimated_daily_fill_percent=round(daily_rate, 2),
+            estimated_days_to_full=round(days, 2),
+            estimated_hours_to_full=round(days * 24.0, 1),
+            method="rule_based_last_collection",
+            used_iot_sensor=False,
+            notes="No live sensor trend; estimated from time since last collection and fill level",
+        )
+
+    total_bins = db.query(func.count(Bin.id)).scalar() or 1
+    wards = db.query(WardPrediction).all()
+    daily_rate = 15.0
+    note = "Estimated using default prototype fill rate"
+    if wards:
+        avg_waste = sum(w.predicted_waste_kg for w in wards) / len(wards)
+        per_bin_kg = avg_waste / max(total_bins, 1)
+        daily_rate = max(5.0, min(per_bin_kg, 50.0))
+        note = f"Estimated from ward waste forecast average divided across {total_bins} bins"
+
+    if bin_obj.overflow_probability is not None:
+        p = float(bin_obj.overflow_probability)
+        if p > 1.0:
+            p = p / 100.0
+        p = max(0.0, min(1.0, p))
+        daily_rate = daily_rate * (0.8 + 0.4 * p)
+        note += f"; adjusted by ML overflow_probability={round(p,2)}"
+
+    days = remaining / max(daily_rate, 1.0)
+    return DaysToFullOut(
+        bin_id=bin_obj.id,
+        location=bin_obj.location,
+        current_fill_level=fill,
+        remaining_fill_percent=round(remaining, 2),
+        estimated_daily_fill_percent=round(daily_rate, 2),
+        estimated_days_to_full=round(days, 2),
+        estimated_hours_to_full=round(days * 24.0, 1),
+        method="rule_based_ward_forecast",
+        used_iot_sensor=False,
+        notes=note,
+    )
 
 # ---------- ROUTES ----------
 @app.get("/")
@@ -344,17 +575,72 @@ async def add_reading(bin_id: int, reading: ReadingCreate, db: Session = Depends
 def get_readings(bin_id: int, db: Session = Depends(get_db)):
     return db.query(SensorReading).filter(SensorReading.bin_id == bin_id).all()
 
-# Complaints
+# Complaints (JSON) with automatic area verification
 @app.post("/complaints", response_model=ComplaintOut)
 async def create_complaint(complaint: ComplaintCreate, db: Session = Depends(get_db)):
-    db_complaint = Complaint(**complaint.model_dump())
+    ver = verify_area_logic(db, complaint.latitude, complaint.longitude)
+    db_complaint = Complaint(
+        **complaint.model_dump(),
+        area_verified=ver["area_verified"],
+        verification_score=ver["verification_score"],
+        nearest_bin_id=ver["nearest_bin_id"],
+        nearest_bin_distance_km=ver["nearest_bin_distance_km"],
+        verification_note=ver["note"],
+    )
     db.add(db_complaint)
     db.commit()
     db.refresh(db_complaint)
     await manager.broadcast({
         "type": "new_complaint",
         "complaint_id": db_complaint.id,
-        "category": db_complaint.category
+        "category": db_complaint.category,
+        "area_verified": db_complaint.area_verified
+    })
+    return db_complaint
+
+# Complaints with image upload + GPS/EXIF verification
+@app.post("/complaints/with-image", response_model=ComplaintOut)
+async def create_complaint_with_image(
+    citizen_name: str = Form("Citizen"),
+    category: str = Form("overflow"),
+    description: str = Form(...),
+    latitude: float = Form(...),
+    longitude: float = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
+    content = await file.read()
+    exif_lat, exif_lon = extract_exif_gps(content)
+    ver = verify_area_logic(db, latitude, longitude, exif_lat, exif_lon)
+
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", file.filename or "upload.jpg")
+    saved_path = UPLOAD_DIR / f"{int(datetime.utcnow().timestamp())}_{safe_name}"
+    saved_path.write_bytes(content)
+
+    db_complaint = Complaint(
+        citizen_name=citizen_name,
+        category=category,
+        description=description,
+        latitude=latitude,
+        longitude=longitude,
+        image_url=f"/uploads/{saved_path.name}",
+        status="pending",
+        area_verified=ver["area_verified"],
+        verification_score=ver["verification_score"],
+        nearest_bin_id=ver["nearest_bin_id"],
+        nearest_bin_distance_km=ver["nearest_bin_distance_km"],
+        exif_latitude=exif_lat,
+        exif_longitude=exif_lon,
+        verification_note=ver["note"],
+    )
+    db.add(db_complaint)
+    db.commit()
+    db.refresh(db_complaint)
+    await manager.broadcast({
+        "type": "new_complaint",
+        "complaint_id": db_complaint.id,
+        "category": db_complaint.category,
+        "area_verified": db_complaint.area_verified
     })
     return db_complaint
 
@@ -496,7 +782,6 @@ async def get_weather(latitude: float = 19.076, longitude: float = 72.8777):
         "longitude": longitude,
         "current": "temperature_2m,precipitation,rain,weather_code",
     }
-
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(url, params=params)
@@ -517,7 +802,6 @@ async def get_weather(latitude: float = 19.076, longitude: float = 72.8777):
     current = data.get("current", {})
     weather_code = current.get("weather_code")
     rainfall = current.get("rain") or 0.0
-
     code_map = {
         0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
         45: "Fog", 48: "Depositing rime fog", 51: "Light drizzle",
@@ -526,7 +810,6 @@ async def get_weather(latitude: float = 19.076, longitude: float = 72.8777):
         80: "Rain showers", 95: "Thunderstorm",
     }
     condition = code_map.get(weather_code, "Unknown")
-
     return WeatherResponse(
         latitude=latitude,
         longitude=longitude,
@@ -552,7 +835,6 @@ async def upload_bin_priorities(file: UploadFile = File(...), db: Session = Depe
     content = await file.read()
     text = content.decode("utf-8-sig", errors="ignore")
     reader = csv.DictReader(io.StringIO(text))
-
     latest_by_bin = {}
     for row in reader:
         bcode = (row.get("bin_id") or "").strip()
@@ -566,10 +848,8 @@ async def upload_bin_priorities(file: UploadFile = File(...), db: Session = Depe
     for bcode, row in latest_by_bin.items():
         digits = re.sub(r"\D", "", bcode)
         bid = int(digits) if digits else (created_or_updated + 1)
-
         db_bin = db.query(Bin).filter(Bin.id == bid).first()
         if not db_bin:
-            # Generate deterministic Mumbai-area map coordinates
             lat = 19.076 + ((bid % 10) - 4.5) * 0.01
             lon = 72.8777 + ((bid // 10) - 4.5) * 0.01
             db_bin = Bin(
@@ -583,12 +863,10 @@ async def upload_bin_priorities(file: UploadFile = File(...), db: Session = Depe
 
         fill = parse_float(row.get("fill_level_percent")) or parse_float(row.get("fill")) or 0
         db_bin.fill_level = int(round(fill))
-
         level = row.get("priority_level") or row.get("level")
         if level:
             db_bin.priority_level = level.strip().upper()
 
-        # Find priority score column dynamically
         score = None
         for k, v in row.items():
             if not k:
@@ -598,12 +876,8 @@ async def upload_bin_priorities(file: UploadFile = File(...), db: Session = Depe
                 score = parse_float(v)
                 if score is not None:
                     break
-        if score is not None:
-            db_bin.priority_score = score
-        else:
-            db_bin.priority_score = float(fill)
+        db_bin.priority_score = score if score is not None else float(fill)
 
-        # Find overflow probability column dynamically
         overflow_p = None
         for k, v in row.items():
             if not k:
@@ -614,25 +888,19 @@ async def upload_bin_priorities(file: UploadFile = File(...), db: Session = Depe
                 break
         if overflow_p is not None:
             db_bin.overflow_probability = overflow_p
-
         created_or_updated += 1
 
     db.commit()
     await manager.broadcast({"type": "priority_updated", "count": created_or_updated})
-    return {
-        "message": "Bin priorities uploaded successfully",
-        "bins_updated": created_or_updated,
-    }
+    return {"message": "Bin priorities uploaded successfully", "bins_updated": created_or_updated}
 
 @app.post("/ml/upload-waste-forecast")
 async def upload_waste_forecast(file: UploadFile = File(...), db: Session = Depends(get_db)):
     content = await file.read()
     text = content.decode("utf-8-sig", errors="ignore")
     reader = csv.DictReader(io.StringIO(text))
-
     db.query(WardPrediction).delete()
     db.commit()
-
     count = 0
     for row in reader:
         if not row:
@@ -647,7 +915,6 @@ async def upload_waste_forecast(file: UploadFile = File(...), db: Session = Depe
             or row.get("sensor_timestamp")
             or "2026-12-28"
         )[:20]
-
         waste = (
             parse_float(row.get("predicted_waste_kg"))
             or parse_float(row.get("waste_kg"))
@@ -655,7 +922,6 @@ async def upload_waste_forecast(file: UploadFile = File(...), db: Session = Depe
             or parse_float(row.get("priority_score"))
             or 0.0
         )
-
         wp = WardPrediction(
             ward_id=ward_id,
             ward_name=str(ward_name),
@@ -664,7 +930,6 @@ async def upload_waste_forecast(file: UploadFile = File(...), db: Session = Depe
         )
         db.add(wp)
         count += 1
-
     db.commit()
     return {"message": "Ward predictions uploaded", "rows_imported": count}
 
@@ -691,6 +956,19 @@ def get_waste_forecasts(ward_id: Optional[int] = None, db: Session = Depends(get
     if ward_id is not None:
         query = query.filter(WardPrediction.ward_id == ward_id)
     return query.order_by(WardPrediction.forecast_date.asc()).all()
+
+# ---------- NEW: DAYS-TO-FULL PREDICTION ----------
+@app.get("/ml/days-to-full", response_model=list[DaysToFullOut])
+def get_all_days_to_full(db: Session = Depends(get_db)):
+    bins = db.query(Bin).all()
+    return [compute_days_to_full(db, b) for b in bins]
+
+@app.get("/ml/days-to-full/{bin_id}", response_model=DaysToFullOut)
+def get_bin_days_to_full(bin_id: int, db: Session = Depends(get_db)):
+    db_bin = db.query(Bin).filter(Bin.id == bin_id).first()
+    if not db_bin:
+        raise HTTPException(status_code=404, detail="Bin not found")
+    return compute_days_to_full(db, db_bin)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8001)
