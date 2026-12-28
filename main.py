@@ -65,11 +65,14 @@ class Complaint(Base):
     status = Column(String, default="pending")
     created_at = Column(DateTime, default=datetime.utcnow)
     area_verified = Column(Boolean, default=False)
+    metadata_verified = Column(Boolean, default=False)
     verification_score = Column(Float, nullable=True)
     nearest_bin_id = Column(Integer, nullable=True)
     nearest_bin_distance_km = Column(Float, nullable=True)
     exif_latitude = Column(Float, nullable=True)
     exif_longitude = Column(Float, nullable=True)
+    gps_match_distance_km = Column(Float, nullable=True)
+    photo_taken_at = Column(String, nullable=True)
     verification_note = Column(String, nullable=True)
 
 class Vehicle(Base):
@@ -171,13 +174,29 @@ class ComplaintOut(BaseModel):
     status: str
     created_at: datetime
     area_verified: Optional[bool] = False
+    metadata_verified: Optional[bool] = False
     verification_score: Optional[float] = None
     nearest_bin_id: Optional[int] = None
     nearest_bin_distance_km: Optional[float] = None
     exif_latitude: Optional[float] = None
     exif_longitude: Optional[float] = None
+    gps_match_distance_km: Optional[float] = None
+    photo_taken_at: Optional[str] = None
     verification_note: Optional[str] = None
     model_config = {"from_attributes": True}
+
+class PhotoMetadataCheckOut(BaseModel):
+    exif_latitude: Optional[float] = None
+    exif_longitude: Optional[float] = None
+    photo_taken_at: Optional[str] = None
+    has_gps_metadata: bool
+    gps_match_distance_km: Optional[float] = None
+    metadata_verified: bool
+    area_verified: bool
+    verification_score: float
+    nearest_bin_id: Optional[int] = None
+    nearest_bin_distance_km: Optional[float] = None
+    verification_note: str
 
 class VehicleCreate(BaseModel):
     registration_number: str
@@ -317,94 +336,134 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
     return 2 * R * math.asin(math.sqrt(a))
 
-def extract_exif_gps(file_bytes: bytes):
+def extract_exif_metadata(file_bytes: bytes):
+    exif_lat = None
+    exif_lon = None
+    photo_taken_at = None
     try:
         from PIL import Image
         img = Image.open(io.BytesIO(file_bytes))
         exif = img.getexif()
-        if not exif:
-            return None, None
-        gps_info = exif.get_ifd(0x8825)
-        if not gps_info:
-            return None, None
-        def to_deg(vals):
-            d, m, s = [float(v) for v in vals]
-            return d + (m / 60.0) + (s / 3600.0)
-        lat_vals = gps_info.get(2)
-        lat_ref = gps_info.get(1)
-        lon_vals = gps_info.get(4)
-        lon_ref = gps_info.get(3)
-        if not lat_vals or not lon_vals:
-            return None, None
-        lat = to_deg(lat_vals)
-        lon = to_deg(lon_vals)
-        if lat_ref in ("S", "s"):
-            lat = -lat
-        if lon_ref in ("W", "w"):
-            lon = -lon
-        return round(lat, 6), round(lon, 6)
-    except Exception:
-        return None, None
+        if exif:
+            gps_info = exif.get_ifd(0x8825)
+            if gps_info:
+                def to_deg(vals):
+                    d, m, s = [float(v) for v in vals]
+                    return d + (m / 60.0) + (s / 3600.0)
+                lat_vals = gps_info.get(2)
+                lat_ref = gps_info.get(1)
+                lon_vals = gps_info.get(4)
+                lon_ref = gps_info.get(3)
+                if lat_vals and lon_vals:
+                    lat = to_deg(lat_vals)
+                    lon = to_deg(lon_vals)
+                    if lat_ref in ("S", "s"):
+                        lat = -lat
+                    if lon_ref in ("W", "w"):
+                        lon = -lon
+                    exif_lat = round(lat, 6)
+                    exif_lon = round(lon, 6)
 
-def verify_area_logic(db: Session, latitude: float, longitude: float, exif_lat: Optional[float] = None, exif_lon: Optional[float] = None):
+            exif_ifd = exif.get_ifd(0x8769)
+            if exif_ifd and 36867 in exif_ifd:
+                photo_taken_at = str(exif_ifd.get(36867))
+            elif exif.get(36867):
+                photo_taken_at = str(exif.get(36867))
+    except Exception:
+        pass
+    return exif_lat, exif_lon, photo_taken_at
+
+def verify_area_logic(
+    db: Session,
+    clicked_lat: float,
+    clicked_lon: float,
+    exif_lat: Optional[float] = None,
+    exif_lon: Optional[float] = None,
+    photo_taken_at: Optional[str] = None
+):
     notes = []
     score = 0.0
+    metadata_verified = False
 
-    in_bounds = (18.80 <= latitude <= 19.35) and (72.70 <= longitude <= 73.10)
-    if in_bounds:
-        score += 30
-        notes.append("GPS within municipal region")
+    # 1. MUST have EXIF GPS metadata
+    if exif_lat is None or exif_lon is None:
+        return {
+            "metadata_verified": False,
+            "area_verified": False,
+            "verification_score": 0.0,
+            "nearest_bin_id": None,
+            "nearest_bin_distance_km": None,
+            "gps_match_distance_km": None,
+            "note": "REJECTED: Photo has no EXIF GPS metadata (screenshot/compressed/edited image or GPS was off). Cannot verify photo location from metadata.",
+        }
+
+    # 2. EXIF GPS within municipal bounds (Mumbai)
+    exif_in_bounds = (18.80 <= exif_lat <= 19.35) and (72.70 <= exif_lon <= 73.10)
+    if exif_in_bounds:
+        score += 35
+        notes.append("EXIF GPS within municipal region")
     else:
-        notes.append("GPS outside usual municipal bounds")
+        notes.append("EXIF GPS outside municipal bounds")
 
+    # 3. Compare EXIF GPS vs clicked GPS (must match within 200m)
+    gps_diff_km = haversine_km(clicked_lat, clicked_lon, exif_lat, exif_lon)
+    if gps_diff_km <= 0.2:
+        score += 30
+        metadata_verified = True
+        notes.append(f"EXIF GPS matches clicked GPS ({gps_diff_km:.3f} km)")
+    else:
+        notes.append(f"EXIF GPS does NOT match clicked GPS (diff {gps_diff_km:.2f} km)")
+
+    # 4. Nearest bin to EXIF GPS (photo location)
     bins = db.query(Bin).all()
     nearest_bin = None
     nearest_dist = None
     if bins:
         for b in bins:
-            d = haversine_km(latitude, longitude, b.latitude, b.longitude)
+            d = haversine_km(exif_lat, exif_lon, b.latitude, b.longitude)
             if nearest_dist is None or d < nearest_dist:
                 nearest_dist = d
                 nearest_bin = b
         if nearest_dist <= 0.5:
-            score += 30
+            score += 20
             notes.append(f"Near known bin #{nearest_bin.id} ({nearest_dist:.3f} km)")
         elif nearest_dist <= 2.0:
-            score += 15
+            score += 10
             notes.append(f"Moderately near bin #{nearest_bin.id} ({nearest_dist:.3f} km)")
         else:
             notes.append(f"Far from known bins ({nearest_dist:.2f} km)")
 
+    # 5. Duplicate check near EXIF GPS within 24h
     cutoff = datetime.utcnow() - timedelta(hours=24)
     recent = db.query(Complaint).filter(Complaint.created_at >= cutoff).all()
     dup_found = False
     for c in recent:
-        if haversine_km(latitude, longitude, c.latitude, c.longitude) <= 0.1:
+        if haversine_km(exif_lat, exif_lon, c.latitude, c.longitude) <= 0.1:
             dup_found = True
             break
     if dup_found:
-        notes.append("Similar complaint already reported nearby in last 24h")
+        notes.append("Duplicate complaint already exists nearby in last 24h")
     else:
-        score += 20
+        score += 15
         notes.append("No nearby duplicate complaint")
 
-    if exif_lat is not None and exif_lon is not None:
-        diff_km = haversine_km(latitude, longitude, exif_lat, exif_lon)
-        if diff_km <= 0.5:
-            score += 20
-            notes.append(f"EXIF GPS matches clicked location ({diff_km:.3f} km)")
-        else:
-            notes.append(f"EXIF GPS differs from clicked location by {diff_km:.2f} km")
+    # 6. Photo timestamp check if present
+    if photo_taken_at:
+        score += 5
+        notes.append(f"Photo timestamp present: {photo_taken_at}")
     else:
-        score += 10
-        notes.append("No EXIF GPS in image; verified via clicked GPS")
+        notes.append("No DateTimeOriginal timestamp in EXIF")
 
-    verified = score >= 60.0 and in_bounds
+    # Strict verification: must have EXIF GPS, inside bounds, and GPS match within 200m
+    area_verified = bool(exif_in_bounds and metadata_verified and score >= 60.0)
+
     return {
-        "area_verified": verified,
+        "metadata_verified": metadata_verified,
+        "area_verified": area_verified,
         "verification_score": round(min(score, 100.0), 2),
         "nearest_bin_id": nearest_bin.id if nearest_bin else None,
         "nearest_bin_distance_km": round(nearest_dist, 3) if nearest_dist is not None else None,
+        "gps_match_distance_km": round(gps_diff_km, 3),
         "note": "; ".join(notes),
     }
 
@@ -450,11 +509,8 @@ def compute_days_to_full(db: Session, bin_obj: Bin) -> DaysToFullOut:
     if last_collection and last_collection.collected_at:
         hours_since = max(1.0, (datetime.utcnow() - last_collection.collected_at).total_seconds() / 3600.0)
         days_since = hours_since / 24.0
-        if fill > 0:
-            daily_rate = float(fill) / days_since
-            daily_rate = max(5.0, min(daily_rate, 40.0))
-        else:
-            daily_rate = 15.0
+        daily_rate = float(fill) / days_since if fill > 0 else 15.0
+        daily_rate = max(5.0, min(daily_rate, 40.0))
         days = remaining / daily_rate
         return DaysToFullOut(
             bin_id=bin_obj.id,
@@ -575,17 +631,40 @@ async def add_reading(bin_id: int, reading: ReadingCreate, db: Session = Depends
 def get_readings(bin_id: int, db: Session = Depends(get_db)):
     return db.query(SensorReading).filter(SensorReading.bin_id == bin_id).all()
 
-# Complaints (JSON) with automatic area verification
-@app.post("/complaints", response_model=ComplaintOut)
-async def create_complaint(complaint: ComplaintCreate, db: Session = Depends(get_db)):
-    ver = verify_area_logic(db, complaint.latitude, complaint.longitude)
-    db_complaint = Complaint(
-        **complaint.model_dump(),
+# Check photo metadata WITHOUT saving complaint
+@app.post("/complaints/check-photo-metadata", response_model=PhotoMetadataCheckOut)
+async def check_photo_metadata(
+    file: UploadFile = File(...),
+    latitude: float = Form(19.076),
+    longitude: float = Form(72.8777),
+    db: Session = Depends(get_db)
+):
+    content = await file.read()
+    exif_lat, exif_lon, taken_at = extract_exif_metadata(content)
+    ver = verify_area_logic(db, latitude, longitude, exif_lat, exif_lon, taken_at)
+    return PhotoMetadataCheckOut(
+        exif_latitude=exif_lat,
+        exif_longitude=exif_lon,
+        photo_taken_at=taken_at,
+        has_gps_metadata=bool(exif_lat is not None and exif_lon is not None),
+        gps_match_distance_km=ver["gps_match_distance_km"],
+        metadata_verified=ver["metadata_verified"],
         area_verified=ver["area_verified"],
         verification_score=ver["verification_score"],
         nearest_bin_id=ver["nearest_bin_id"],
         nearest_bin_distance_km=ver["nearest_bin_distance_km"],
         verification_note=ver["note"],
+    )
+
+# Complaints (JSON) — no photo => metadata verification false
+@app.post("/complaints", response_model=ComplaintOut)
+async def create_complaint(complaint: ComplaintCreate, db: Session = Depends(get_db)):
+    db_complaint = Complaint(
+        **complaint.model_dump(),
+        area_verified=False,
+        metadata_verified=False,
+        verification_score=0.0,
+        verification_note="No photo uploaded; metadata location verification not performed",
     )
     db.add(db_complaint)
     db.commit()
@@ -598,7 +677,7 @@ async def create_complaint(complaint: ComplaintCreate, db: Session = Depends(get
     })
     return db_complaint
 
-# Complaints with image upload + GPS/EXIF verification
+# Complaints with image upload + strict EXIF metadata verification
 @app.post("/complaints/with-image", response_model=ComplaintOut)
 async def create_complaint_with_image(
     citizen_name: str = Form("Citizen"),
@@ -610,8 +689,8 @@ async def create_complaint_with_image(
     db: Session = Depends(get_db)
 ):
     content = await file.read()
-    exif_lat, exif_lon = extract_exif_gps(content)
-    ver = verify_area_logic(db, latitude, longitude, exif_lat, exif_lon)
+    exif_lat, exif_lon, taken_at = extract_exif_metadata(content)
+    ver = verify_area_logic(db, latitude, longitude, exif_lat, exif_lon, taken_at)
 
     safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", file.filename or "upload.jpg")
     saved_path = UPLOAD_DIR / f"{int(datetime.utcnow().timestamp())}_{safe_name}"
@@ -626,11 +705,14 @@ async def create_complaint_with_image(
         image_url=f"/uploads/{saved_path.name}",
         status="pending",
         area_verified=ver["area_verified"],
+        metadata_verified=ver["metadata_verified"],
         verification_score=ver["verification_score"],
         nearest_bin_id=ver["nearest_bin_id"],
         nearest_bin_distance_km=ver["nearest_bin_distance_km"],
         exif_latitude=exif_lat,
         exif_longitude=exif_lon,
+        gps_match_distance_km=ver["gps_match_distance_km"],
+        photo_taken_at=taken_at,
         verification_note=ver["note"],
     )
     db.add(db_complaint)
@@ -742,7 +824,6 @@ def get_fuel_analytics(db: Session = Depends(get_db)):
     fuel_liters = total_distance * 0.25
     fuel_cost = fuel_liters * 90.0
     co2_kg = fuel_liters * 2.68
-
     return FuelAnalytics(
         total_collections=total_collections,
         total_distance_km=float(total_distance),
@@ -762,7 +843,6 @@ def get_dashboard_kpis(db: Session = Depends(get_db)):
     total_complaints = db.query(func.count(Complaint.id)).scalar() or 0
     pending_complaints = db.query(func.count(Complaint.id)).filter(Complaint.status == "pending").scalar() or 0
     total_waste = db.query(func.coalesce(func.sum(SensorReading.weight_kg), 0.0)).scalar()
-
     return DashboardKPIs(
         total_bins=total_bins,
         critical_bins=critical_bins,
@@ -798,7 +878,6 @@ async def get_weather(latitude: float = 19.076, longitude: float = 72.8777):
             condition="Weather unavailable",
             flood_alert=False,
         )
-
     current = data.get("current", {})
     weather_code = current.get("weather_code")
     rainfall = current.get("rain") or 0.0
@@ -957,7 +1036,7 @@ def get_waste_forecasts(ward_id: Optional[int] = None, db: Session = Depends(get
         query = query.filter(WardPrediction.ward_id == ward_id)
     return query.order_by(WardPrediction.forecast_date.asc()).all()
 
-# ---------- NEW: DAYS-TO-FULL PREDICTION ----------
+# ---------- DAYS-TO-FULL PREDICTION ----------
 @app.get("/ml/days-to-full", response_model=list[DaysToFullOut])
 def get_all_days_to_full(db: Session = Depends(get_db)):
     bins = db.query(Bin).all()
