@@ -3,10 +3,16 @@ import io
 import csv
 import re
 import math
+import json
+import base64
+import hmac
+import hashlib
+import secrets
+import time
 from pathlib import Path
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form
+from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, DateTime, Text, Boolean, func
@@ -27,10 +33,22 @@ engine = create_engine(
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
+JWT_SECRET = os.getenv("JWT_SECRET", "ps54-super-secret-key-change-me")
+JWT_EXPIRE_HOURS = 24
+
 class Base(DeclarativeBase):
     pass
 
 # ---------- TABLES ----------
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String, unique=True, nullable=False, index=True)
+    hashed_password = Column(String, nullable=False)
+    full_name = Column(String, nullable=True)
+    role = Column(String, default="citizen")  # admin, driver, citizen
+    created_at = Column(DateTime, default=datetime.utcnow)
+
 class Bin(Base):
     __tablename__ = "bins"
     id = Column(Integer, primary_key=True, index=True)
@@ -117,7 +135,85 @@ class ImageDetection(Base):
 
 Base.metadata.create_all(bind=engine)
 
+# ---------- AUTH HELPERS (No extra packages needed) ----------
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return f"{salt}${dk.hex()}"
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        salt, hex_hash = stored.split("$", 1)
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+        return hmac.compare_digest(dk.hex(), hex_hash)
+    except Exception:
+        return False
+
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("utf-8")
+
+def b64url_decode(data: str) -> bytes:
+    pad = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + pad)
+
+def create_access_token(user_id: int, role: str, email: str) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "sub": user_id,
+        "role": role,
+        "email": email,
+        "exp": int(time.time()) + JWT_EXPIRE_HOURS * 3600
+    }
+    h_b64 = b64url_encode(json.dumps(header, separators=(",", ":")).encode())
+    p_b64 = b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
+    signing_input = f"{h_b64}.{p_b64}".encode()
+    sig = hmac.new(JWT_SECRET.encode(), signing_input, hashlib.sha256).digest()
+    return f"{h_b64}.{p_b64}.{b64url_encode(sig)}"
+
+def decode_access_token(token: str) -> dict:
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            raise ValueError("Invalid token")
+        h_b64, p_b64, s_b64 = parts
+        signing_input = f"{h_b64}.{p_b64}".encode()
+        expected_sig = hmac.new(JWT_SECRET.encode(), signing_input, hashlib.sha256).digest()
+        actual_sig = b64url_decode(s_b64)
+        if not hmac.compare_digest(expected_sig, actual_sig):
+            raise ValueError("Invalid signature")
+        payload = json.loads(b64url_decode(p_b64).decode())
+        if payload.get("exp", 0) < int(time.time()):
+            raise ValueError("Token expired")
+        return payload
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
 # ---------- SCHEMAS ----------
+class UserRegister(BaseModel):
+    email: str
+    password: str
+    full_name: Optional[str] = None
+    role: str = "citizen"  # citizen, driver, admin
+
+class UserLogin(BaseModel):
+    email: str
+    password: str
+
+class UserOut(BaseModel):
+    id: int
+    email: str
+    full_name: Optional[str]
+    role: str
+    created_at: datetime
+    model_config = {"from_attributes": True}
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    role: str
+    user_id: int
+    full_name: Optional[str] = None
+
 class BinCreate(BaseModel):
     location: str
     latitude: float
@@ -328,7 +424,25 @@ def get_db():
     finally:
         db.close()
 
-# ---------- HELPER FUNCTIONS ----------
+def get_current_user(authorization: Optional[str] = Header(None), db: Session = Depends(get_db)) -> User:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing Bearer token")
+    token = authorization.split(" ", 1)[1].strip()
+    payload = decode_access_token(token)
+    user_id = payload.get("sub")
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
+
+def require_role(*roles: str):
+    def checker(user: User = Depends(get_current_user)) -> User:
+        if user.role not in roles:
+            raise HTTPException(status_code=403, detail=f"Requires role: {', '.join(roles)}")
+        return user
+    return checker
+
+# ---------- HELPERS ----------
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     R = 6371.0
     dlat = math.radians(lat2 - lat1)
@@ -363,7 +477,6 @@ def extract_exif_metadata(file_bytes: bytes):
                         lon = -lon
                     exif_lat = round(lat, 6)
                     exif_lon = round(lon, 6)
-
             exif_ifd = exif.get_ifd(0x8769)
             if exif_ifd and 36867 in exif_ifd:
                 photo_taken_at = str(exif_ifd.get(36867))
@@ -373,19 +486,11 @@ def extract_exif_metadata(file_bytes: bytes):
         pass
     return exif_lat, exif_lon, photo_taken_at
 
-def verify_area_logic(
-    db: Session,
-    clicked_lat: float,
-    clicked_lon: float,
-    exif_lat: Optional[float] = None,
-    exif_lon: Optional[float] = None,
-    photo_taken_at: Optional[str] = None
-):
+def verify_area_logic(db, clicked_lat, clicked_lon, exif_lat=None, exif_lon=None, photo_taken_at=None):
     notes = []
     score = 0.0
     metadata_verified = False
 
-    # 1. MUST have EXIF GPS metadata
     if exif_lat is None or exif_lon is None:
         return {
             "metadata_verified": False,
@@ -394,10 +499,9 @@ def verify_area_logic(
             "nearest_bin_id": None,
             "nearest_bin_distance_km": None,
             "gps_match_distance_km": None,
-            "note": "REJECTED: Photo has no EXIF GPS metadata (screenshot/compressed/edited image or GPS was off). Cannot verify photo location from metadata.",
+            "note": "REJECTED: Photo has no EXIF GPS metadata.",
         }
 
-    # 2. EXIF GPS within municipal bounds (Mumbai)
     exif_in_bounds = (18.80 <= exif_lat <= 19.35) and (72.70 <= exif_lon <= 73.10)
     if exif_in_bounds:
         score += 35
@@ -405,7 +509,6 @@ def verify_area_logic(
     else:
         notes.append("EXIF GPS outside municipal bounds")
 
-    # 3. Compare EXIF GPS vs clicked GPS (must match within 200m)
     gps_diff_km = haversine_km(clicked_lat, clicked_lon, exif_lat, exif_lon)
     if gps_diff_km <= 0.2:
         score += 30
@@ -414,7 +517,6 @@ def verify_area_logic(
     else:
         notes.append(f"EXIF GPS does NOT match clicked GPS (diff {gps_diff_km:.2f} km)")
 
-    # 4. Nearest bin to EXIF GPS (photo location)
     bins = db.query(Bin).all()
     nearest_bin = None
     nearest_dist = None
@@ -433,30 +535,22 @@ def verify_area_logic(
         else:
             notes.append(f"Far from known bins ({nearest_dist:.2f} km)")
 
-    # 5. Duplicate check near EXIF GPS within 24h
     cutoff = datetime.utcnow() - timedelta(hours=24)
     recent = db.query(Complaint).filter(Complaint.created_at >= cutoff).all()
-    dup_found = False
-    for c in recent:
-        if haversine_km(exif_lat, exif_lon, c.latitude, c.longitude) <= 0.1:
-            dup_found = True
-            break
+    dup_found = any(haversine_km(exif_lat, exif_lon, c.latitude, c.longitude) <= 0.1 for c in recent)
     if dup_found:
         notes.append("Duplicate complaint already exists nearby in last 24h")
     else:
         score += 15
         notes.append("No nearby duplicate complaint")
 
-    # 6. Photo timestamp check if present
     if photo_taken_at:
         score += 5
         notes.append(f"Photo timestamp present: {photo_taken_at}")
     else:
         notes.append("No DateTimeOriginal timestamp in EXIF")
 
-    # Strict verification: must have EXIF GPS, inside bounds, and GPS match within 200m
     area_verified = bool(exif_in_bounds and metadata_verified and score >= 60.0)
-
     return {
         "metadata_verified": metadata_verified,
         "area_verified": area_verified,
@@ -467,23 +561,16 @@ def verify_area_logic(
         "note": "; ".join(notes),
     }
 
-def compute_days_to_full(db: Session, bin_obj: Bin) -> DaysToFullOut:
+def compute_days_to_full(db, bin_obj):
     fill = max(0, min(100, int(bin_obj.fill_level or 0)))
     remaining = max(0.0, 100.0 - float(fill))
     if remaining == 0:
         return DaysToFullOut(
-            bin_id=bin_obj.id,
-            location=bin_obj.location,
-            current_fill_level=fill,
-            remaining_fill_percent=0.0,
-            estimated_daily_fill_percent=0.0,
-            estimated_days_to_full=0.0,
-            estimated_hours_to_full=0.0,
-            method="already_full",
-            used_iot_sensor=False,
-            notes="Bin is already at 100% capacity",
+            bin_id=bin_obj.id, location=bin_obj.location, current_fill_level=fill,
+            remaining_fill_percent=0.0, estimated_daily_fill_percent=0.0,
+            estimated_days_to_full=0.0, estimated_hours_to_full=0.0,
+            method="already_full", used_iot_sensor=False, notes="Bin is already full"
         )
-
     readings = db.query(SensorReading).filter(SensorReading.bin_id == bin_obj.id).order_by(SensorReading.recorded_at.asc()).all()
     if len(readings) >= 2:
         first, last = readings[0], readings[-1]
@@ -493,38 +580,12 @@ def compute_days_to_full(db: Session, bin_obj: Bin) -> DaysToFullOut:
             if rate > 0:
                 days = remaining / rate
                 return DaysToFullOut(
-                    bin_id=bin_obj.id,
-                    location=bin_obj.location,
-                    current_fill_level=fill,
-                    remaining_fill_percent=round(remaining, 2),
-                    estimated_daily_fill_percent=round(rate, 2),
-                    estimated_days_to_full=round(days, 2),
-                    estimated_hours_to_full=round(days * 24.0, 1),
-                    method="iot_sensor_trend",
-                    used_iot_sensor=True,
-                    notes="Calculated from recent sensor reading trend",
+                    bin_id=bin_obj.id, location=bin_obj.location, current_fill_level=fill,
+                    remaining_fill_percent=round(remaining, 2), estimated_daily_fill_percent=round(rate, 2),
+                    estimated_days_to_full=round(days, 2), estimated_hours_to_full=round(days * 24.0, 1),
+                    method="iot_sensor_trend", used_iot_sensor=True,
+                    notes="Calculated from recent sensor reading trend"
                 )
-
-    last_collection = db.query(CollectionRecord).filter(CollectionRecord.bin_id == bin_obj.id).order_by(CollectionRecord.collected_at.desc()).first()
-    if last_collection and last_collection.collected_at:
-        hours_since = max(1.0, (datetime.utcnow() - last_collection.collected_at).total_seconds() / 3600.0)
-        days_since = hours_since / 24.0
-        daily_rate = float(fill) / days_since if fill > 0 else 15.0
-        daily_rate = max(5.0, min(daily_rate, 40.0))
-        days = remaining / daily_rate
-        return DaysToFullOut(
-            bin_id=bin_obj.id,
-            location=bin_obj.location,
-            current_fill_level=fill,
-            remaining_fill_percent=round(remaining, 2),
-            estimated_daily_fill_percent=round(daily_rate, 2),
-            estimated_days_to_full=round(days, 2),
-            estimated_hours_to_full=round(days * 24.0, 1),
-            method="rule_based_last_collection",
-            used_iot_sensor=False,
-            notes="No live sensor trend; estimated from time since last collection and fill level",
-        )
-
     total_bins = db.query(func.count(Bin.id)).scalar() or 1
     wards = db.query(WardPrediction).all()
     daily_rate = 15.0
@@ -533,28 +594,20 @@ def compute_days_to_full(db: Session, bin_obj: Bin) -> DaysToFullOut:
         avg_waste = sum(w.predicted_waste_kg for w in wards) / len(wards)
         per_bin_kg = avg_waste / max(total_bins, 1)
         daily_rate = max(5.0, min(per_bin_kg, 50.0))
-        note = f"Estimated from ward waste forecast average divided across {total_bins} bins"
-
+        note = f"Estimated from ward waste forecast average across {total_bins} bins"
     if bin_obj.overflow_probability is not None:
         p = float(bin_obj.overflow_probability)
         if p > 1.0:
-            p = p / 100.0
+            p /= 100.0
         p = max(0.0, min(1.0, p))
         daily_rate = daily_rate * (0.8 + 0.4 * p)
-        note += f"; adjusted by ML overflow_probability={round(p,2)}"
-
+        note += f"; adjusted by overflow_probability={round(p,2)}"
     days = remaining / max(daily_rate, 1.0)
     return DaysToFullOut(
-        bin_id=bin_obj.id,
-        location=bin_obj.location,
-        current_fill_level=fill,
-        remaining_fill_percent=round(remaining, 2),
-        estimated_daily_fill_percent=round(daily_rate, 2),
-        estimated_days_to_full=round(days, 2),
-        estimated_hours_to_full=round(days * 24.0, 1),
-        method="rule_based_ward_forecast",
-        used_iot_sensor=False,
-        notes=note,
+        bin_id=bin_obj.id, location=bin_obj.location, current_fill_level=fill,
+        remaining_fill_percent=round(remaining, 2), estimated_daily_fill_percent=round(daily_rate, 2),
+        estimated_days_to_full=round(days, 2), estimated_hours_to_full=round(days * 24.0, 1),
+        method="rule_based_ward_forecast", used_iot_sensor=False, notes=note
     )
 
 # ---------- ROUTES ----------
@@ -575,7 +628,50 @@ async def websocket_endpoint(websocket: WebSocket):
     except WebSocketDisconnect:
         manager.disconnect(websocket)
 
-# Bins
+# ---------- AUTH ROUTES ----------
+@app.post("/auth/register", response_model=UserOut)
+def register(user: UserRegister, db: Session = Depends(get_db)):
+    email = user.email.strip().lower()
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(status_code=400, detail="Email already registered")
+    role = (user.role or "citizen").strip().lower()
+    if role not in ("admin", "driver", "citizen"):
+        raise HTTPException(status_code=400, detail="Role must be admin, driver, or citizen")
+    db_user = User(
+        email=email,
+        hashed_password=hash_password(user.password),
+        full_name=user.full_name,
+        role=role,
+    )
+    db.add(db_user)
+    db.commit()
+    db.refresh(db_user)
+    return db_user
+
+@app.post("/auth/login", response_model=TokenResponse)
+def login(credentials: UserLogin, db: Session = Depends(get_db)):
+    email = credentials.email.strip().lower()
+    db_user = db.query(User).filter(User.email == email).first()
+    if not db_user or not verify_password(credentials.password, db_user.hashed_password):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    token = create_access_token(db_user.id, db_user.role, db_user.email)
+    return TokenResponse(
+        access_token=token,
+        token_type="bearer",
+        role=db_user.role,
+        user_id=db_user.id,
+        full_name=db_user.full_name,
+    )
+
+@app.get("/auth/me", response_model=UserOut)
+def me(current_user: User = Depends(get_current_user)):
+    return current_user
+
+@app.get("/auth/users", response_model=list[UserOut])
+def list_users(db: Session = Depends(get_db)):
+    return db.query(User).all()
+
+# ---------- BINS & SENSORS ----------
 @app.get("/bins", response_model=list[BinOut])
 def get_bins(db: Session = Depends(get_db)):
     return db.query(Bin).all()
@@ -605,7 +701,6 @@ def update_fill_level(bin_id: int, update: FillUpdate, db: Session = Depends(get
     db.refresh(db_bin)
     return db_bin
 
-# Sensor readings
 @app.post("/bins/{bin_id}/readings", response_model=ReadingOut)
 async def add_reading(bin_id: int, reading: ReadingCreate, db: Session = Depends(get_db)):
     db_bin = db.query(Bin).filter(Bin.id == bin_id).first()
@@ -631,7 +726,7 @@ async def add_reading(bin_id: int, reading: ReadingCreate, db: Session = Depends
 def get_readings(bin_id: int, db: Session = Depends(get_db)):
     return db.query(SensorReading).filter(SensorReading.bin_id == bin_id).all()
 
-# Check photo metadata WITHOUT saving complaint
+# ---------- COMPLAINTS ----------
 @app.post("/complaints/check-photo-metadata", response_model=PhotoMetadataCheckOut)
 async def check_photo_metadata(
     file: UploadFile = File(...),
@@ -656,7 +751,6 @@ async def check_photo_metadata(
         verification_note=ver["note"],
     )
 
-# Complaints (JSON) — no photo => metadata verification false
 @app.post("/complaints", response_model=ComplaintOut)
 async def create_complaint(complaint: ComplaintCreate, db: Session = Depends(get_db)):
     db_complaint = Complaint(
@@ -677,7 +771,6 @@ async def create_complaint(complaint: ComplaintCreate, db: Session = Depends(get
     })
     return db_complaint
 
-# Complaints with image upload + strict EXIF metadata verification
 @app.post("/complaints/with-image", response_model=ComplaintOut)
 async def create_complaint_with_image(
     citizen_name: str = Form("Citizen"),
@@ -743,7 +836,7 @@ def update_complaint_status(complaint_id: int, update: ComplaintStatusUpdate, db
     db.refresh(db_complaint)
     return db_complaint
 
-# Vehicles
+# ---------- VEHICLES ----------
 @app.post("/vehicles", response_model=VehicleOut)
 def add_vehicle(vehicle: VehicleCreate, db: Session = Depends(get_db)):
     db_vehicle = Vehicle(**vehicle.model_dump())
@@ -793,7 +886,7 @@ def update_vehicle_status(vehicle_id: int, update: VehicleStatusUpdate, db: Sess
     db.refresh(db_vehicle)
     return db_vehicle
 
-# Collection Records
+# ---------- COLLECTIONS & ANALYTICS ----------
 @app.post("/collections", response_model=CollectionOut)
 async def add_collection(record: CollectionCreate, db: Session = Depends(get_db)):
     db_bin = db.query(Bin).filter(Bin.id == record.bin_id).first()
@@ -815,7 +908,6 @@ async def add_collection(record: CollectionCreate, db: Session = Depends(get_db)
 def get_collections(db: Session = Depends(get_db)):
     return db.query(CollectionRecord).all()
 
-# Fuel Analytics
 @app.get("/analytics/fuel", response_model=FuelAnalytics)
 def get_fuel_analytics(db: Session = Depends(get_db)):
     total_collections = db.query(func.count(CollectionRecord.id)).scalar() or 0
@@ -833,7 +925,6 @@ def get_fuel_analytics(db: Session = Depends(get_db)):
         estimated_co2_kg=round(co2_kg, 2),
     )
 
-# Dashboard KPIs
 @app.get("/dashboard/kpis", response_model=DashboardKPIs)
 def get_dashboard_kpis(db: Session = Depends(get_db)):
     total_bins = db.query(func.count(Bin.id)).scalar() or 0
@@ -853,7 +944,7 @@ def get_dashboard_kpis(db: Session = Depends(get_db)):
         total_waste_recorded_kg=float(total_waste),
     )
 
-# Weather
+# ---------- WEATHER ----------
 @app.get("/weather/current", response_model=WeatherResponse)
 async def get_weather(latitude: float = 19.076, longitude: float = 72.8777):
     url = "https://api.open-meteo.com/v1/forecast"
@@ -900,7 +991,7 @@ async def get_weather(latitude: float = 19.076, longitude: float = 72.8777):
         flood_alert=rainfall >= 10.0,
     )
 
-# ---------- ML CSV UPLOAD ENDPOINTS ----------
+# ---------- ML CSV UPLOAD & READ ----------
 def parse_float(val):
     if val is None or str(val).strip() == "":
         return None
@@ -1036,7 +1127,6 @@ def get_waste_forecasts(ward_id: Optional[int] = None, db: Session = Depends(get
         query = query.filter(WardPrediction.ward_id == ward_id)
     return query.order_by(WardPrediction.forecast_date.asc()).all()
 
-# ---------- DAYS-TO-FULL PREDICTION ----------
 @app.get("/ml/days-to-full", response_model=list[DaysToFullOut])
 def get_all_days_to_full(db: Session = Depends(get_db)):
     bins = db.query(Bin).all()
