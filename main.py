@@ -1,40 +1,32 @@
-import os
-import io
-import csv
-import re
-import math
-import json
-import base64
-import hmac
-import hashlib
-import secrets
-import time
+import os, io, csv, re, math, json, base64, hmac, hashlib, secrets, time
 from pathlib import Path
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Header
+from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File, Form, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, DateTime, Text, Boolean, func
+from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, DateTime, Text, Boolean, func, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session, relationship
 from pydantic import BaseModel
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, List
 import uvicorn
 
 load_dotenv()
-
 SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./ps54.db")
 connect_args = {"check_same_thread": False} if SQLALCHEMY_DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(
-    SQLALCHEMY_DATABASE_URL,
-    connect_args=connect_args,
-    pool_pre_ping=True
-)
+engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 JWT_SECRET = os.getenv("JWT_SECRET", "ps54-super-secret-key-change-me")
 JWT_EXPIRE_HOURS = 24
+ML_DIR = Path(os.getenv("ML_MODEL_DIR", "ml_models"))
+
+try:
+    import joblib
+    HAS_JOBLIB = True
+except Exception:
+    HAS_JOBLIB = False
 
 class Base(DeclarativeBase):
     pass
@@ -46,7 +38,7 @@ class User(Base):
     email = Column(String, unique=True, nullable=False, index=True)
     hashed_password = Column(String, nullable=False)
     full_name = Column(String, nullable=True)
-    role = Column(String, default="citizen")  # admin, driver, citizen
+    role = Column(String, default="citizen")
     created_at = Column(DateTime, default=datetime.utcnow)
 
 class Bin(Base):
@@ -133,9 +125,43 @@ class ImageDetection(Base):
     image_url = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
+class Route(Base):
+    __tablename__ = "routes"
+    id = Column(Integer, primary_key=True, index=True)
+    vehicle_id = Column(Integer, ForeignKey("vehicles.id"), nullable=True)
+    status = Column(String, default="planned")
+    total_distance_km = Column(Float, default=0.0)
+    estimated_time_min = Column(Float, default=0.0)
+    total_load_kg = Column(Float, default=0.0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    stops = relationship("RouteStop", back_populates="route", cascade="all, delete-orphan")
+
+class RouteStop(Base):
+    __tablename__ = "route_stops"
+    id = Column(Integer, primary_key=True, index=True)
+    route_id = Column(Integer, ForeignKey("routes.id"), nullable=False)
+    bin_id = Column(Integer, ForeignKey("bins.id"), nullable=False)
+    stop_order = Column(Integer, nullable=False)
+    priority_level = Column(String, nullable=True)
+    estimated_arrival_min = Column(Float, default=0.0)
+    distance_from_prev_km = Column(Float, default=0.0)
+    status = Column(String, default="pending")
+    route = relationship("Route", back_populates="stops")
+
+class BlockedRoad(Base):
+    __tablename__ = "blocked_roads"
+    id = Column(Integer, primary_key=True, index=True)
+    label = Column(String, nullable=True)
+    latitude = Column(Float, nullable=False)
+    longitude = Column(Float, nullable=False)
+    radius_km = Column(Float, default=0.5)
+    reason = Column(String, default="blocked")
+    active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
 Base.metadata.create_all(bind=engine)
 
-# ---------- AUTH HELPERS (No extra packages needed) ----------
+# ---------- AUTH HELPERS ----------
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
@@ -158,12 +184,7 @@ def b64url_decode(data: str) -> bytes:
 
 def create_access_token(user_id: int, role: str, email: str) -> str:
     header = {"alg": "HS256", "typ": "JWT"}
-    payload = {
-        "sub": user_id,
-        "role": role,
-        "email": email,
-        "exp": int(time.time()) + JWT_EXPIRE_HOURS * 3600
-    }
+    payload = {"sub": user_id, "role": role, "email": email, "exp": int(time.time()) + JWT_EXPIRE_HOURS * 3600}
     h_b64 = b64url_encode(json.dumps(header, separators=(",", ":")).encode())
     p_b64 = b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
     signing_input = f"{h_b64}.{p_b64}".encode()
@@ -178,12 +199,11 @@ def decode_access_token(token: str) -> dict:
         h_b64, p_b64, s_b64 = parts
         signing_input = f"{h_b64}.{p_b64}".encode()
         expected_sig = hmac.new(JWT_SECRET.encode(), signing_input, hashlib.sha256).digest()
-        actual_sig = b64url_decode(s_b64)
-        if not hmac.compare_digest(expected_sig, actual_sig):
+        if not hmac.compare_digest(expected_sig, b64url_decode(s_b64)):
             raise ValueError("Invalid signature")
         payload = json.loads(b64url_decode(p_b64).decode())
         if payload.get("exp", 0) < int(time.time()):
-            raise ValueError("Token expired")
+            raise ValueError("Expired")
         return payload
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
@@ -193,7 +213,7 @@ class UserRegister(BaseModel):
     email: str
     password: str
     full_name: Optional[str] = None
-    role: str = "citizen"  # citizen, driver, admin
+    role: str = "citizen"
 
 class UserLogin(BaseModel):
     email: str
@@ -381,19 +401,110 @@ class DaysToFullOut(BaseModel):
     used_iot_sensor: bool
     notes: str
 
-# ---------- WEBSOCKET MANAGER ----------
+class WastePredictRequest(BaseModel):
+    ward_id: int
+    forecast_date: Optional[str] = None
+    day_of_week: Optional[int] = None
+    is_weekend: Optional[int] = None
+    area_type: Optional[str] = "residential"
+    population_census2011: Optional[float] = None
+    population_density_census2011: Optional[float] = None
+    previous_day_waste: Optional[float] = None
+    previous_7_day_avg: Optional[float] = None
+    use_historical_features: bool = False
+
+class OverflowPredictRequest(BaseModel):
+    bin_id: Optional[int] = None
+    fill: float
+    weight: Optional[float] = None
+    capacity: Optional[float] = 100.0
+    previous_fill: Optional[float] = None
+    fill_rate: Optional[float] = None
+    minutes_since_collection: Optional[float] = None
+    hour: Optional[int] = None
+    waste_type: Optional[str] = "mixed"
+    weekday: Optional[int] = None
+
+class PriorityBinRequest(BaseModel):
+    fill: float
+    overflow_probability: Optional[float] = None
+    complaint_score: Optional[float] = None
+
+class PriorityWardRequest(BaseModel):
+    predicted_waste_kg: float
+    complaint_score: Optional[float] = None
+    population_density_census2011: Optional[float] = None
+    max_waste_reference: Optional[float] = None
+
+class OptimizeRouteRequest(BaseModel):
+    max_bins: int = 25
+    min_fill_level: int = 75
+    vehicle_ids: Optional[List[int]] = None
+    blocked_lat: Optional[float] = None
+    blocked_lon: Optional[float] = None
+    blocked_radius_km: float = 0.5
+    use_osrm: bool = False
+
+class RecalculateRouteRequest(BaseModel):
+    reason: str = "dynamic_update"
+    vehicle_id: Optional[int] = None
+    complaint_id: Optional[int] = None
+    blocked_road_id: Optional[int] = None
+
+class BlockedRoadCreate(BaseModel):
+    label: str
+    latitude: float
+    longitude: float
+    radius_km: float = 0.5
+    reason: str = "blocked"
+
+class RouteStopOut(BaseModel):
+    stop_id: Optional[int] = None
+    stop_order: int
+    bin_id: int
+    location: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    fill_level: Optional[int] = None
+    priority_level: Optional[str] = None
+    distance_from_prev_km: float
+    estimated_arrival_min: float
+    status: str
+
+class RouteOut(BaseModel):
+    route_id: int
+    vehicle_id: Optional[int]
+    registration_number: Optional[str] = None
+    status: str
+    total_distance_km: float
+    estimated_time_min: float
+    total_load_kg: float
+    stops_count: int
+    stops: List[RouteStopOut]
+
+class RouteCompareOut(BaseModel):
+    bins_served: int
+    fixed_route_distance_km: float
+    optimized_route_distance_km: float
+    distance_saved_km: float
+    distance_saved_percent: float
+    fixed_time_min: float
+    optimized_time_min: float
+    time_saved_min: float
+    fuel_saved_liters: float
+    cost_saved_inr: float
+    co2_saved_kg: float
+
+# ---------- WEBSOCKET ----------
 class ConnectionManager:
     def __init__(self):
         self.active_connections: list[WebSocket] = []
-
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
         self.active_connections.append(websocket)
-
     def disconnect(self, websocket: WebSocket):
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
-
     async def broadcast(self, message: dict):
         for connection in list(self.active_connections):
             try:
@@ -402,20 +513,11 @@ class ConnectionManager:
                 self.disconnect(connection)
 
 manager = ConnectionManager()
-
 app = FastAPI()
-
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 def get_db():
     db = SessionLocal()
@@ -429,31 +531,33 @@ def get_current_user(authorization: Optional[str] = Header(None), db: Session = 
         raise HTTPException(status_code=401, detail="Missing Bearer token")
     token = authorization.split(" ", 1)[1].strip()
     payload = decode_access_token(token)
-    user_id = payload.get("sub")
-    user = db.query(User).filter(User.id == user_id).first()
+    user = db.query(User).filter(User.id == payload.get("sub")).first()
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
     return user
 
-def require_role(*roles: str):
-    def checker(user: User = Depends(get_current_user)) -> User:
-        if user.role not in roles:
-            raise HTTPException(status_code=403, detail=f"Requires role: {', '.join(roles)}")
-        return user
-    return checker
-
 # ---------- HELPERS ----------
-def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+def haversine_km(lat1, lon1, lat2, lon2):
     R = 6371.0
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+    a = math.sin(dlat/2)**2 + math.cos(math.radians(lat1))*math.cos(math.radians(lat2))*math.sin(dlon/2)**2
     return 2 * R * math.asin(math.sqrt(a))
 
-def extract_exif_metadata(file_bytes: bytes):
-    exif_lat = None
-    exif_lon = None
-    photo_taken_at = None
+def priority_rank(p):
+    return {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}.get((p or "").upper(), 1)
+
+def estimate_bin_load_kg(b):
+    return round(max(5.0, (float(b.fill_level or 0)/100.0)*60.0), 2)
+
+def level_from_score(score):
+    if score >= 80: return "CRITICAL"
+    if score >= 60: return "HIGH"
+    if score >= 40: return "MEDIUM"
+    return "LOW"
+
+def extract_exif_metadata(file_bytes):
+    exif_lat = exif_lon = photo_taken_at = None
     try:
         from PIL import Image
         img = Image.open(io.BytesIO(file_bytes))
@@ -463,20 +567,14 @@ def extract_exif_metadata(file_bytes: bytes):
             if gps_info:
                 def to_deg(vals):
                     d, m, s = [float(v) for v in vals]
-                    return d + (m / 60.0) + (s / 3600.0)
-                lat_vals = gps_info.get(2)
-                lat_ref = gps_info.get(1)
-                lon_vals = gps_info.get(4)
-                lon_ref = gps_info.get(3)
+                    return d + (m/60.0) + (s/3600.0)
+                lat_vals, lat_ref = gps_info.get(2), gps_info.get(1)
+                lon_vals, lon_ref = gps_info.get(4), gps_info.get(3)
                 if lat_vals and lon_vals:
-                    lat = to_deg(lat_vals)
-                    lon = to_deg(lon_vals)
-                    if lat_ref in ("S", "s"):
-                        lat = -lat
-                    if lon_ref in ("W", "w"):
-                        lon = -lon
-                    exif_lat = round(lat, 6)
-                    exif_lon = round(lon, 6)
+                    lat, lon = to_deg(lat_vals), to_deg(lon_vals)
+                    if lat_ref in ("S", "s"): lat = -lat
+                    if lon_ref in ("W", "w"): lon = -lon
+                    exif_lat, exif_lon = round(lat, 6), round(lon, 6)
             exif_ifd = exif.get_ifd(0x8769)
             if exif_ifd and 36867 in exif_ifd:
                 photo_taken_at = str(exif_ifd.get(36867))
@@ -487,90 +585,58 @@ def extract_exif_metadata(file_bytes: bytes):
     return exif_lat, exif_lon, photo_taken_at
 
 def verify_area_logic(db, clicked_lat, clicked_lon, exif_lat=None, exif_lon=None, photo_taken_at=None):
-    notes = []
-    score = 0.0
-    metadata_verified = False
-
+    notes, score, metadata_verified = [], 0.0, False
     if exif_lat is None or exif_lon is None:
-        return {
-            "metadata_verified": False,
-            "area_verified": False,
-            "verification_score": 0.0,
-            "nearest_bin_id": None,
-            "nearest_bin_distance_km": None,
-            "gps_match_distance_km": None,
-            "note": "REJECTED: Photo has no EXIF GPS metadata.",
-        }
-
-    exif_in_bounds = (18.80 <= exif_lat <= 19.35) and (72.70 <= exif_lon <= 73.10)
-    if exif_in_bounds:
-        score += 35
-        notes.append("EXIF GPS within municipal region")
+        return {"metadata_verified": False, "area_verified": False, "verification_score": 0.0,
+                "nearest_bin_id": None, "nearest_bin_distance_km": None, "gps_match_distance_km": None,
+                "note": "REJECTED: Photo has no EXIF GPS metadata."}
+    in_bounds = (18.80 <= exif_lat <= 19.35) and (72.70 <= exif_lon <= 73.10)
+    if in_bounds:
+        score += 35; notes.append("EXIF GPS within municipal region")
     else:
         notes.append("EXIF GPS outside municipal bounds")
-
-    gps_diff_km = haversine_km(clicked_lat, clicked_lon, exif_lat, exif_lon)
-    if gps_diff_km <= 0.2:
-        score += 30
-        metadata_verified = True
-        notes.append(f"EXIF GPS matches clicked GPS ({gps_diff_km:.3f} km)")
+    gps_diff = haversine_km(clicked_lat, clicked_lon, exif_lat, exif_lon)
+    if gps_diff <= 0.2:
+        score += 30; metadata_verified = True; notes.append(f"EXIF GPS matches clicked GPS ({gps_diff:.3f} km)")
     else:
-        notes.append(f"EXIF GPS does NOT match clicked GPS (diff {gps_diff_km:.2f} km)")
-
+        notes.append(f"EXIF GPS does NOT match clicked GPS (diff {gps_diff:.2f} km)")
     bins = db.query(Bin).all()
-    nearest_bin = None
-    nearest_dist = None
-    if bins:
-        for b in bins:
-            d = haversine_km(exif_lat, exif_lon, b.latitude, b.longitude)
-            if nearest_dist is None or d < nearest_dist:
-                nearest_dist = d
-                nearest_bin = b
+    nearest_bin, nearest_dist = None, None
+    for b in bins:
+        d = haversine_km(exif_lat, exif_lon, b.latitude, b.longitude)
+        if nearest_dist is None or d < nearest_dist:
+            nearest_dist, nearest_bin = d, b
+    if nearest_dist is not None:
         if nearest_dist <= 0.5:
-            score += 20
-            notes.append(f"Near known bin #{nearest_bin.id} ({nearest_dist:.3f} km)")
+            score += 20; notes.append(f"Near known bin #{nearest_bin.id} ({nearest_dist:.3f} km)")
         elif nearest_dist <= 2.0:
-            score += 10
-            notes.append(f"Moderately near bin #{nearest_bin.id} ({nearest_dist:.3f} km)")
+            score += 10; notes.append(f"Moderately near bin #{nearest_bin.id} ({nearest_dist:.3f} km)")
         else:
             notes.append(f"Far from known bins ({nearest_dist:.2f} km)")
-
     cutoff = datetime.utcnow() - timedelta(hours=24)
     recent = db.query(Complaint).filter(Complaint.created_at >= cutoff).all()
-    dup_found = any(haversine_km(exif_lat, exif_lon, c.latitude, c.longitude) <= 0.1 for c in recent)
-    if dup_found:
+    if any(haversine_km(exif_lat, exif_lon, c.latitude, c.longitude) <= 0.1 for c in recent):
         notes.append("Duplicate complaint already exists nearby in last 24h")
     else:
-        score += 15
-        notes.append("No nearby duplicate complaint")
-
+        score += 15; notes.append("No nearby duplicate complaint")
     if photo_taken_at:
-        score += 5
-        notes.append(f"Photo timestamp present: {photo_taken_at}")
+        score += 5; notes.append(f"Photo timestamp present: {photo_taken_at}")
     else:
         notes.append("No DateTimeOriginal timestamp in EXIF")
-
-    area_verified = bool(exif_in_bounds and metadata_verified and score >= 60.0)
-    return {
-        "metadata_verified": metadata_verified,
-        "area_verified": area_verified,
-        "verification_score": round(min(score, 100.0), 2),
-        "nearest_bin_id": nearest_bin.id if nearest_bin else None,
-        "nearest_bin_distance_km": round(nearest_dist, 3) if nearest_dist is not None else None,
-        "gps_match_distance_km": round(gps_diff_km, 3),
-        "note": "; ".join(notes),
-    }
+    return {"metadata_verified": metadata_verified, "area_verified": bool(in_bounds and metadata_verified and score >= 60.0),
+            "verification_score": round(min(score, 100.0), 2),
+            "nearest_bin_id": nearest_bin.id if nearest_bin else None,
+            "nearest_bin_distance_km": round(nearest_dist, 3) if nearest_dist is not None else None,
+            "gps_match_distance_km": round(gps_diff, 3), "note": "; ".join(notes)}
 
 def compute_days_to_full(db, bin_obj):
     fill = max(0, min(100, int(bin_obj.fill_level or 0)))
     remaining = max(0.0, 100.0 - float(fill))
     if remaining == 0:
-        return DaysToFullOut(
-            bin_id=bin_obj.id, location=bin_obj.location, current_fill_level=fill,
-            remaining_fill_percent=0.0, estimated_daily_fill_percent=0.0,
-            estimated_days_to_full=0.0, estimated_hours_to_full=0.0,
-            method="already_full", used_iot_sensor=False, notes="Bin is already full"
-        )
+        return DaysToFullOut(bin_id=bin_obj.id, location=bin_obj.location, current_fill_level=fill,
+                             remaining_fill_percent=0.0, estimated_daily_fill_percent=0.0,
+                             estimated_days_to_full=0.0, estimated_hours_to_full=0.0,
+                             method="already_full", used_iot_sensor=False, notes="Bin is already full")
     readings = db.query(SensorReading).filter(SensorReading.bin_id == bin_obj.id).order_by(SensorReading.recorded_at.asc()).all()
     if len(readings) >= 2:
         first, last = readings[0], readings[-1]
@@ -579,56 +645,91 @@ def compute_days_to_full(db, bin_obj):
             rate = (float(last.fill_level) - float(first.fill_level)) / dt_days
             if rate > 0:
                 days = remaining / rate
-                return DaysToFullOut(
-                    bin_id=bin_obj.id, location=bin_obj.location, current_fill_level=fill,
-                    remaining_fill_percent=round(remaining, 2), estimated_daily_fill_percent=round(rate, 2),
-                    estimated_days_to_full=round(days, 2), estimated_hours_to_full=round(days * 24.0, 1),
-                    method="iot_sensor_trend", used_iot_sensor=True,
-                    notes="Calculated from recent sensor reading trend"
-                )
+                return DaysToFullOut(bin_id=bin_obj.id, location=bin_obj.location, current_fill_level=fill,
+                                     remaining_fill_percent=round(remaining, 2), estimated_daily_fill_percent=round(rate, 2),
+                                     estimated_days_to_full=round(days, 2), estimated_hours_to_full=round(days*24.0, 1),
+                                     method="iot_sensor_trend", used_iot_sensor=True, notes="Calculated from recent sensor trend")
     total_bins = db.query(func.count(Bin.id)).scalar() or 1
     wards = db.query(WardPrediction).all()
-    daily_rate = 15.0
-    note = "Estimated using default prototype fill rate"
+    daily_rate = 15.0; note = "Estimated using default prototype fill rate"
     if wards:
         avg_waste = sum(w.predicted_waste_kg for w in wards) / len(wards)
-        per_bin_kg = avg_waste / max(total_bins, 1)
-        daily_rate = max(5.0, min(per_bin_kg, 50.0))
+        daily_rate = max(5.0, min(avg_waste / max(total_bins, 1), 50.0))
         note = f"Estimated from ward waste forecast average across {total_bins} bins"
     if bin_obj.overflow_probability is not None:
         p = float(bin_obj.overflow_probability)
-        if p > 1.0:
-            p /= 100.0
+        p = p/100.0 if p > 1.0 else p
         p = max(0.0, min(1.0, p))
-        daily_rate = daily_rate * (0.8 + 0.4 * p)
+        daily_rate *= (0.8 + 0.4*p)
         note += f"; adjusted by overflow_probability={round(p,2)}"
     days = remaining / max(daily_rate, 1.0)
-    return DaysToFullOut(
-        bin_id=bin_obj.id, location=bin_obj.location, current_fill_level=fill,
-        remaining_fill_percent=round(remaining, 2), estimated_daily_fill_percent=round(daily_rate, 2),
-        estimated_days_to_full=round(days, 2), estimated_hours_to_full=round(days * 24.0, 1),
-        method="rule_based_ward_forecast", used_iot_sensor=False, notes=note
-    )
+    return DaysToFullOut(bin_id=bin_obj.id, location=bin_obj.location, current_fill_level=fill,
+                         remaining_fill_percent=round(remaining, 2), estimated_daily_fill_percent=round(daily_rate, 2),
+                         estimated_days_to_full=round(days, 2), estimated_hours_to_full=round(days*24.0, 1),
+                         method="rule_based_ward_forecast", used_iot_sensor=False, notes=note)
+
+def road_distance_km(lat1, lon1, lat2, lon2, use_osrm=False):
+    if use_osrm:
+        try:
+            url = f"http://router.project-osrm.org/route/v1/driving/{lon1},{lat1};{lon2},{lat2}?overview=false"
+            with httpx.Client(timeout=2.0) as client:
+                r = client.get(url)
+                if r.status_code == 200 and r.json().get("routes"):
+                    return float(r.json()["routes"][0]["distance"]) / 1000.0
+        except Exception:
+            pass
+    return haversine_km(lat1, lon1, lat2, lon2) * 1.25
+
+def optimize_stop_order(start_lat, start_lon, stops, use_osrm=False):
+    if not stops: return []
+    remaining = list(stops); ordered = []; cur_lat, cur_lon = start_lat, start_lon
+    while remaining:
+        ni, nd = 0, None
+        for i, b in enumerate(remaining):
+            d = road_distance_km(cur_lat, cur_lon, b.latitude, b.longitude, use_osrm)
+            if nd is None or d < nd: nd, ni = d, i
+        chosen = remaining.pop(ni); ordered.append(chosen); cur_lat, cur_lon = chosen.latitude, chosen.longitude
+    return ordered
+
+def serialize_route(r, db):
+    stops_out = []
+    for s in sorted(r.stops, key=lambda x: x.stop_order):
+        b = db.query(Bin).filter(Bin.id == s.bin_id).first()
+        stops_out.append(RouteStopOut(stop_id=s.id, stop_order=s.stop_order, bin_id=s.bin_id,
+            location=b.location if b else None, latitude=b.latitude if b else None, longitude=b.longitude if b else None,
+            fill_level=b.fill_level if b else None, priority_level=s.priority_level,
+            distance_from_prev_km=round(s.distance_from_prev_km or 0, 3),
+            estimated_arrival_min=round(s.estimated_arrival_min or 0, 1), status=s.status))
+    v = db.query(Vehicle).filter(Vehicle.id == r.vehicle_id).first() if r.vehicle_id else None
+    return RouteOut(route_id=r.id, vehicle_id=r.vehicle_id, registration_number=v.registration_number if v else None,
+        status=r.status, total_distance_km=round(r.total_distance_km or 0, 2),
+        estimated_time_min=round(r.estimated_time_min or 0, 1), total_load_kg=round(r.total_load_kg or 0, 2),
+        stops_count=len(stops_out), stops=stops_out)
+
+def ensure_demo_vehicles(db):
+    if db.query(Vehicle).count() == 0:
+        db.add_all([
+            Vehicle(registration_number="MH01AB0001", driver_name="Ravi", capacity_kg=1000.0, latitude=19.076, longitude=72.8777, status="available"),
+            Vehicle(registration_number="MH01AB0002", driver_name="Amit", capacity_kg=1000.0, latitude=19.090, longitude=72.890, status="available"),
+            Vehicle(registration_number="MH01AB0003", driver_name="Suresh", capacity_kg=1000.0, latitude=19.060, longitude=72.860, status="available"),
+        ])
+        db.commit()
 
 # ---------- ROUTES ----------
 @app.get("/")
-def home():
-    return {"message": "Backend is working"}
+def home(): return {"message": "Backend is working"}
 
 @app.get("/health")
-def health():
-    return {"status": "ok"}
+def health(): return {"status": "ok"}
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     try:
-        while True:
-            await websocket.receive_text()
+        while True: await websocket.receive_text()
     except WebSocketDisconnect:
         manager.disconnect(websocket)
 
-# ---------- AUTH ROUTES ----------
 @app.post("/auth/register", response_model=UserOut)
 def register(user: UserRegister, db: Session = Depends(get_db)):
     email = user.email.strip().lower()
@@ -636,508 +737,582 @@ def register(user: UserRegister, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Email already registered")
     role = (user.role or "citizen").strip().lower()
     if role not in ("admin", "driver", "citizen"):
-        raise HTTPException(status_code=400, detail="Role must be admin, driver, or citizen")
-    db_user = User(
-        email=email,
-        hashed_password=hash_password(user.password),
-        full_name=user.full_name,
-        role=role,
-    )
-    db.add(db_user)
-    db.commit()
-    db.refresh(db_user)
-    return db_user
+        raise HTTPException(status_code=400, detail="Invalid role")
+    u = User(email=email, hashed_password=hash_password(user.password), full_name=user.full_name, role=role)
+    db.add(u); db.commit(); db.refresh(u)
+    return u
 
 @app.post("/auth/login", response_model=TokenResponse)
-def login(credentials: UserLogin, db: Session = Depends(get_db)):
-    email = credentials.email.strip().lower()
-    db_user = db.query(User).filter(User.email == email).first()
-    if not db_user or not verify_password(credentials.password, db_user.hashed_password):
+def login(c: UserLogin, db: Session = Depends(get_db)):
+    u = db.query(User).filter(User.email == c.email.strip().lower()).first()
+    if not u or not verify_password(c.password, u.hashed_password):
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    token = create_access_token(db_user.id, db_user.role, db_user.email)
-    return TokenResponse(
-        access_token=token,
-        token_type="bearer",
-        role=db_user.role,
-        user_id=db_user.id,
-        full_name=db_user.full_name,
-    )
+    token = create_access_token(u.id, u.role, u.email)
+    return TokenResponse(access_token=token, role=u.role, user_id=u.id, full_name=u.full_name)
 
 @app.get("/auth/me", response_model=UserOut)
-def me(current_user: User = Depends(get_current_user)):
-    return current_user
+def me(u: User = Depends(get_current_user)): return u
 
 @app.get("/auth/users", response_model=list[UserOut])
-def list_users(db: Session = Depends(get_db)):
-    return db.query(User).all()
+def list_users(db: Session = Depends(get_db)): return db.query(User).all()
 
-# ---------- BINS & SENSORS ----------
 @app.get("/bins", response_model=list[BinOut])
-def get_bins(db: Session = Depends(get_db)):
-    return db.query(Bin).all()
+def get_bins(db: Session = Depends(get_db)): return db.query(Bin).all()
 
 @app.get("/bins/{bin_id}", response_model=BinOut)
 def get_bin(bin_id: int, db: Session = Depends(get_db)):
-    db_bin = db.query(Bin).filter(Bin.id == bin_id).first()
-    if not db_bin:
-        raise HTTPException(status_code=404, detail="Bin not found")
-    return db_bin
+    b = db.query(Bin).filter(Bin.id == bin_id).first()
+    if not b: raise HTTPException(status_code=404, detail="Bin not found")
+    return b
 
 @app.post("/bins", response_model=BinOut)
 def add_bin(new_bin: BinCreate, db: Session = Depends(get_db)):
-    db_bin = Bin(**new_bin.model_dump())
-    db.add(db_bin)
-    db.commit()
-    db.refresh(db_bin)
-    return db_bin
+    b = Bin(**new_bin.model_dump()); db.add(b); db.commit(); db.refresh(b); return b
 
 @app.patch("/bins/{bin_id}", response_model=BinOut)
-def update_fill_level(bin_id: int, update: FillUpdate, db: Session = Depends(get_db)):
-    db_bin = db.query(Bin).filter(Bin.id == bin_id).first()
-    if not db_bin:
-        raise HTTPException(status_code=404, detail="Bin not found")
-    db_bin.fill_level = update.fill_level
-    db.commit()
-    db.refresh(db_bin)
-    return db_bin
+def update_fill(bin_id: int, update: FillUpdate, db: Session = Depends(get_db)):
+    b = db.query(Bin).filter(Bin.id == bin_id).first()
+    if not b: raise HTTPException(status_code=404, detail="Bin not found")
+    b.fill_level = update.fill_level; db.commit(); db.refresh(b); return b
 
 @app.post("/bins/{bin_id}/readings", response_model=ReadingOut)
 async def add_reading(bin_id: int, reading: ReadingCreate, db: Session = Depends(get_db)):
-    db_bin = db.query(Bin).filter(Bin.id == bin_id).first()
-    if not db_bin:
-        raise HTTPException(status_code=404, detail="Bin not found")
-    new_reading = SensorReading(
-        bin_id=bin_id,
-        fill_level=reading.fill_level,
-        weight_kg=reading.weight_kg
-    )
-    db.add(new_reading)
-    db_bin.fill_level = reading.fill_level
-    db.commit()
-    db.refresh(new_reading)
-    await manager.broadcast({
-        "type": "bin_update",
-        "bin_id": bin_id,
-        "fill_level": reading.fill_level
-    })
-    return new_reading
+    b = db.query(Bin).filter(Bin.id == bin_id).first()
+    if not b: raise HTTPException(status_code=404, detail="Bin not found")
+    r = SensorReading(bin_id=bin_id, fill_level=reading.fill_level, weight_kg=reading.weight_kg)
+    db.add(r); b.fill_level = reading.fill_level; db.commit(); db.refresh(r)
+    await manager.broadcast({"type": "bin_update", "bin_id": bin_id, "fill_level": reading.fill_level})
+    return r
 
 @app.get("/bins/{bin_id}/readings", response_model=list[ReadingOut])
 def get_readings(bin_id: int, db: Session = Depends(get_db)):
     return db.query(SensorReading).filter(SensorReading.bin_id == bin_id).all()
 
-# ---------- COMPLAINTS ----------
 @app.post("/complaints/check-photo-metadata", response_model=PhotoMetadataCheckOut)
-async def check_photo_metadata(
-    file: UploadFile = File(...),
-    latitude: float = Form(19.076),
-    longitude: float = Form(72.8777),
-    db: Session = Depends(get_db)
-):
+async def check_photo_metadata(file: UploadFile = File(...), latitude: float = Form(19.076), longitude: float = Form(72.8777), db: Session = Depends(get_db)):
     content = await file.read()
     exif_lat, exif_lon, taken_at = extract_exif_metadata(content)
     ver = verify_area_logic(db, latitude, longitude, exif_lat, exif_lon, taken_at)
-    return PhotoMetadataCheckOut(
-        exif_latitude=exif_lat,
-        exif_longitude=exif_lon,
-        photo_taken_at=taken_at,
+    return PhotoMetadataCheckOut(exif_latitude=exif_lat, exif_longitude=exif_lon, photo_taken_at=taken_at,
         has_gps_metadata=bool(exif_lat is not None and exif_lon is not None),
-        gps_match_distance_km=ver["gps_match_distance_km"],
-        metadata_verified=ver["metadata_verified"],
-        area_verified=ver["area_verified"],
-        verification_score=ver["verification_score"],
-        nearest_bin_id=ver["nearest_bin_id"],
-        nearest_bin_distance_km=ver["nearest_bin_distance_km"],
-        verification_note=ver["note"],
-    )
+        gps_match_distance_km=ver["gps_match_distance_km"], metadata_verified=ver["metadata_verified"],
+        area_verified=ver["area_verified"], verification_score=ver["verification_score"],
+        nearest_bin_id=ver["nearest_bin_id"], nearest_bin_distance_km=ver["nearest_bin_distance_km"],
+        verification_note=ver["note"])
 
 @app.post("/complaints", response_model=ComplaintOut)
-async def create_complaint(complaint: ComplaintCreate, db: Session = Depends(get_db)):
-    db_complaint = Complaint(
-        **complaint.model_dump(),
-        area_verified=False,
-        metadata_verified=False,
-        verification_score=0.0,
-        verification_note="No photo uploaded; metadata location verification not performed",
-    )
-    db.add(db_complaint)
-    db.commit()
-    db.refresh(db_complaint)
-    await manager.broadcast({
-        "type": "new_complaint",
-        "complaint_id": db_complaint.id,
-        "category": db_complaint.category,
-        "area_verified": db_complaint.area_verified
-    })
-    return db_complaint
+async def create_complaint(c: ComplaintCreate, db: Session = Depends(get_db)):
+    dc = Complaint(**c.model_dump(), area_verified=False, metadata_verified=False, verification_score=0.0,
+                   verification_note="No photo uploaded")
+    db.add(dc); db.commit(); db.refresh(dc)
+    await manager.broadcast({"type": "new_complaint", "complaint_id": dc.id, "category": dc.category, "area_verified": dc.area_verified})
+    return dc
 
 @app.post("/complaints/with-image", response_model=ComplaintOut)
-async def create_complaint_with_image(
-    citizen_name: str = Form("Citizen"),
-    category: str = Form("overflow"),
-    description: str = Form(...),
-    latitude: float = Form(...),
-    longitude: float = Form(...),
-    file: UploadFile = File(...),
-    db: Session = Depends(get_db)
-):
+async def create_complaint_with_image(citizen_name: str = Form("Citizen"), category: str = Form("overflow"),
+    description: str = Form(...), latitude: float = Form(...), longitude: float = Form(...),
+    file: UploadFile = File(...), db: Session = Depends(get_db)):
     content = await file.read()
     exif_lat, exif_lon, taken_at = extract_exif_metadata(content)
     ver = verify_area_logic(db, latitude, longitude, exif_lat, exif_lon, taken_at)
-
     safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", file.filename or "upload.jpg")
     saved_path = UPLOAD_DIR / f"{int(datetime.utcnow().timestamp())}_{safe_name}"
     saved_path.write_bytes(content)
-
-    db_complaint = Complaint(
-        citizen_name=citizen_name,
-        category=category,
-        description=description,
-        latitude=latitude,
-        longitude=longitude,
-        image_url=f"/uploads/{saved_path.name}",
-        status="pending",
-        area_verified=ver["area_verified"],
-        metadata_verified=ver["metadata_verified"],
-        verification_score=ver["verification_score"],
-        nearest_bin_id=ver["nearest_bin_id"],
-        nearest_bin_distance_km=ver["nearest_bin_distance_km"],
-        exif_latitude=exif_lat,
-        exif_longitude=exif_lon,
-        gps_match_distance_km=ver["gps_match_distance_km"],
-        photo_taken_at=taken_at,
-        verification_note=ver["note"],
-    )
-    db.add(db_complaint)
-    db.commit()
-    db.refresh(db_complaint)
-    await manager.broadcast({
-        "type": "new_complaint",
-        "complaint_id": db_complaint.id,
-        "category": db_complaint.category,
-        "area_verified": db_complaint.area_verified
-    })
-    return db_complaint
+    dc = Complaint(citizen_name=citizen_name, category=category, description=description, latitude=latitude,
+        longitude=longitude, image_url=f"/uploads/{saved_path.name}", status="pending",
+        area_verified=ver["area_verified"], metadata_verified=ver["metadata_verified"],
+        verification_score=ver["verification_score"], nearest_bin_id=ver["nearest_bin_id"],
+        nearest_bin_distance_km=ver["nearest_bin_distance_km"], exif_latitude=exif_lat, exif_longitude=exif_lon,
+        gps_match_distance_km=ver["gps_match_distance_km"], photo_taken_at=taken_at, verification_note=ver["note"])
+    db.add(dc); db.commit(); db.refresh(dc)
+    await manager.broadcast({"type": "new_complaint", "complaint_id": dc.id, "category": dc.category, "area_verified": dc.area_verified})
+    return dc
 
 @app.get("/complaints", response_model=list[ComplaintOut])
 def get_complaints(status: Optional[str] = None, db: Session = Depends(get_db)):
-    query = db.query(Complaint)
-    if status:
-        query = query.filter(Complaint.status == status)
-    return query.all()
+    q = db.query(Complaint)
+    if status: q = q.filter(Complaint.status == status)
+    return q.all()
 
 @app.patch("/complaints/{complaint_id}/status", response_model=ComplaintOut)
 def update_complaint_status(complaint_id: int, update: ComplaintStatusUpdate, db: Session = Depends(get_db)):
-    db_complaint = db.query(Complaint).filter(Complaint.id == complaint_id).first()
-    if not db_complaint:
-        raise HTTPException(status_code=404, detail="Complaint not found")
-    db_complaint.status = update.status
-    db.commit()
-    db.refresh(db_complaint)
-    return db_complaint
+    c = db.query(Complaint).filter(Complaint.id == complaint_id).first()
+    if not c: raise HTTPException(status_code=404, detail="Complaint not found")
+    c.status = update.status; db.commit(); db.refresh(c); return c
 
-# ---------- VEHICLES ----------
 @app.post("/vehicles", response_model=VehicleOut)
-def add_vehicle(vehicle: VehicleCreate, db: Session = Depends(get_db)):
-    db_vehicle = Vehicle(**vehicle.model_dump())
-    db.add(db_vehicle)
-    db.commit()
-    db.refresh(db_vehicle)
-    return db_vehicle
+def add_vehicle(v: VehicleCreate, db: Session = Depends(get_db)):
+    dv = Vehicle(**v.model_dump()); db.add(dv); db.commit(); db.refresh(dv); return dv
 
 @app.get("/vehicles", response_model=list[VehicleOut])
 def get_vehicles(status: Optional[str] = None, db: Session = Depends(get_db)):
-    query = db.query(Vehicle)
-    if status:
-        query = query.filter(Vehicle.status == status)
-    return query.all()
+    q = db.query(Vehicle)
+    if status: q = q.filter(Vehicle.status == status)
+    return q.all()
 
 @app.patch("/vehicles/{vehicle_id}/location", response_model=VehicleOut)
 async def update_vehicle_location(vehicle_id: int, loc: VehicleLocationUpdate, db: Session = Depends(get_db)):
-    db_vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
-    if not db_vehicle:
-        raise HTTPException(status_code=404, detail="Vehicle not found")
-    db_vehicle.latitude = loc.latitude
-    db_vehicle.longitude = loc.longitude
-    if loc.current_load_kg is not None:
-        db_vehicle.current_load_kg = loc.current_load_kg
-    if loc.status is not None:
-        db_vehicle.status = loc.status
-    db.commit()
-    db.refresh(db_vehicle)
-    await manager.broadcast({
-        "type": "vehicle_location",
-        "vehicle_id": vehicle_id,
-        "latitude": loc.latitude,
-        "longitude": loc.longitude,
-        "status": db_vehicle.status
-    })
-    return db_vehicle
+    v = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
+    if not v: raise HTTPException(status_code=404, detail="Vehicle not found")
+    v.latitude = loc.latitude; v.longitude = loc.longitude
+    if loc.current_load_kg is not None: v.current_load_kg = loc.current_load_kg
+    if loc.status is not None: v.status = loc.status
+    db.commit(); db.refresh(v)
+    await manager.broadcast({"type": "vehicle_location", "vehicle_id": vehicle_id, "latitude": loc.latitude, "longitude": loc.longitude, "status": v.status})
+    return v
 
 @app.patch("/vehicles/{vehicle_id}/status", response_model=VehicleOut)
 def update_vehicle_status(vehicle_id: int, update: VehicleStatusUpdate, db: Session = Depends(get_db)):
-    db_vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
-    if not db_vehicle:
-        raise HTTPException(status_code=404, detail="Vehicle not found")
-    db_vehicle.status = update.status
-    if update.current_load_kg is not None:
-        db_vehicle.current_load_kg = update.current_load_kg
-    db.commit()
-    db.refresh(db_vehicle)
-    return db_vehicle
+    v = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
+    if not v: raise HTTPException(status_code=404, detail="Vehicle not found")
+    v.status = update.status
+    if update.current_load_kg is not None: v.current_load_kg = update.current_load_kg
+    db.commit(); db.refresh(v); return v
 
-# ---------- COLLECTIONS & ANALYTICS ----------
 @app.post("/collections", response_model=CollectionOut)
-async def add_collection(record: CollectionCreate, db: Session = Depends(get_db)):
-    db_bin = db.query(Bin).filter(Bin.id == record.bin_id).first()
-    if not db_bin:
-        raise HTTPException(status_code=404, detail="Bin not found")
-    new_record = CollectionRecord(**record.model_dump())
-    db.add(new_record)
-    db_bin.fill_level = 0
-    db.commit()
-    db.refresh(new_record)
-    await manager.broadcast({
-        "type": "bin_collected",
-        "bin_id": record.bin_id,
-        "waste_collected_kg": record.waste_collected_kg
-    })
-    return new_record
+async def add_collection(r: CollectionCreate, db: Session = Depends(get_db)):
+    b = db.query(Bin).filter(Bin.id == r.bin_id).first()
+    if not b: raise HTTPException(status_code=404, detail="Bin not found")
+    rec = CollectionRecord(**r.model_dump()); db.add(rec); b.fill_level = 0; db.commit(); db.refresh(rec)
+    await manager.broadcast({"type": "bin_collected", "bin_id": r.bin_id, "waste_collected_kg": r.waste_collected_kg})
+    return rec
 
 @app.get("/collections", response_model=list[CollectionOut])
-def get_collections(db: Session = Depends(get_db)):
-    return db.query(CollectionRecord).all()
+def get_collections(db: Session = Depends(get_db)): return db.query(CollectionRecord).all()
 
 @app.get("/analytics/fuel", response_model=FuelAnalytics)
 def get_fuel_analytics(db: Session = Depends(get_db)):
-    total_collections = db.query(func.count(CollectionRecord.id)).scalar() or 0
-    total_distance = db.query(func.coalesce(func.sum(CollectionRecord.distance_km), 0.0)).scalar() or 0.0
-    total_waste = db.query(func.coalesce(func.sum(CollectionRecord.waste_collected_kg), 0.0)).scalar() or 0.0
-    fuel_liters = total_distance * 0.25
-    fuel_cost = fuel_liters * 90.0
-    co2_kg = fuel_liters * 2.68
-    return FuelAnalytics(
-        total_collections=total_collections,
-        total_distance_km=float(total_distance),
-        total_waste_collected_kg=float(total_waste),
-        estimated_fuel_liters=round(fuel_liters, 2),
-        estimated_fuel_cost_inr=round(fuel_cost, 2),
-        estimated_co2_kg=round(co2_kg, 2),
-    )
+    tc = db.query(func.count(CollectionRecord.id)).scalar() or 0
+    td = db.query(func.coalesce(func.sum(CollectionRecord.distance_km), 0.0)).scalar() or 0.0
+    tw = db.query(func.coalesce(func.sum(CollectionRecord.waste_collected_kg), 0.0)).scalar() or 0.0
+    fl = td * 0.25
+    return FuelAnalytics(total_collections=tc, total_distance_km=float(td), total_waste_collected_kg=float(tw),
+                         estimated_fuel_liters=round(fl, 2), estimated_fuel_cost_inr=round(fl*90.0, 2), estimated_co2_kg=round(fl*2.68, 2))
 
 @app.get("/dashboard/kpis", response_model=DashboardKPIs)
 def get_dashboard_kpis(db: Session = Depends(get_db)):
-    total_bins = db.query(func.count(Bin.id)).scalar() or 0
-    critical_bins = db.query(func.count(Bin.id)).filter(Bin.fill_level >= 80).scalar() or 0
-    total_vehicles = db.query(func.count(Vehicle.id)).scalar() or 0
-    active_vehicles = db.query(func.count(Vehicle.id)).filter(Vehicle.status != "breakdown").scalar() or 0
-    total_complaints = db.query(func.count(Complaint.id)).scalar() or 0
-    pending_complaints = db.query(func.count(Complaint.id)).filter(Complaint.status == "pending").scalar() or 0
-    total_waste = db.query(func.coalesce(func.sum(SensorReading.weight_kg), 0.0)).scalar()
     return DashboardKPIs(
-        total_bins=total_bins,
-        critical_bins=critical_bins,
-        total_vehicles=total_vehicles,
-        active_vehicles=active_vehicles,
-        total_complaints=total_complaints,
-        pending_complaints=pending_complaints,
-        total_waste_recorded_kg=float(total_waste),
-    )
+        total_bins=db.query(func.count(Bin.id)).scalar() or 0,
+        critical_bins=db.query(func.count(Bin.id)).filter(Bin.fill_level >= 80).scalar() or 0,
+        total_vehicles=db.query(func.count(Vehicle.id)).scalar() or 0,
+        active_vehicles=db.query(func.count(Vehicle.id)).filter(Vehicle.status != "breakdown").scalar() or 0,
+        total_complaints=db.query(func.count(Complaint.id)).scalar() or 0,
+        pending_complaints=db.query(func.count(Complaint.id)).filter(Complaint.status == "pending").scalar() or 0,
+        total_waste_recorded_kg=float(db.query(func.coalesce(func.sum(SensorReading.weight_kg), 0.0)).scalar() or 0.0))
 
-# ---------- WEATHER ----------
 @app.get("/weather/current", response_model=WeatherResponse)
 async def get_weather(latitude: float = 19.076, longitude: float = 72.8777):
-    url = "https://api.open-meteo.com/v1/forecast"
-    params = {
-        "latitude": latitude,
-        "longitude": longitude,
-        "current": "temperature_2m,precipitation,rain,weather_code",
-    }
+    params = {"latitude": latitude, "longitude": longitude, "current": "temperature_2m,precipitation,rain,weather_code"}
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get(url, params=params)
-            resp.raise_for_status()
-            data = resp.json()
+            resp = await client.get("https://api.open-meteo.com/v1/forecast", params=params)
+            resp.raise_for_status(); data = resp.json()
     except Exception:
-        return WeatherResponse(
-            latitude=latitude,
-            longitude=longitude,
-            temperature_c=None,
-            rainfall_mm=None,
-            rain_mm=None,
-            weather_code=None,
-            condition="Weather unavailable",
-            flood_alert=False,
-        )
-    current = data.get("current", {})
-    weather_code = current.get("weather_code")
-    rainfall = current.get("rain") or 0.0
-    code_map = {
-        0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
-        45: "Fog", 48: "Depositing rime fog", 51: "Light drizzle",
-        53: "Moderate drizzle", 55: "Dense drizzle", 61: "Slight rain",
-        63: "Moderate rain", 65: "Heavy rain", 71: "Slight snow",
-        80: "Rain showers", 95: "Thunderstorm",
-    }
-    condition = code_map.get(weather_code, "Unknown")
-    return WeatherResponse(
-        latitude=latitude,
-        longitude=longitude,
-        temperature_c=current.get("temperature_2m"),
-        rainfall_mm=current.get("precipitation"),
-        rain_mm=rainfall,
-        weather_code=weather_code,
-        condition=condition,
-        flood_alert=rainfall >= 10.0,
-    )
+        return WeatherResponse(latitude=latitude, longitude=longitude, temperature_c=None, rainfall_mm=None, rain_mm=None, weather_code=None, condition="Weather unavailable", flood_alert=False)
+    cur = data.get("current", {}); wc = cur.get("weather_code"); rain = cur.get("rain") or 0.0
+    cmap = {0:"Clear sky",1:"Mainly clear",2:"Partly cloudy",3:"Overcast",45:"Fog",48:"Rime fog",51:"Light drizzle",53:"Moderate drizzle",55:"Dense drizzle",61:"Slight rain",63:"Moderate rain",65:"Heavy rain",71:"Slight snow",80:"Rain showers",95:"Thunderstorm"}
+    return WeatherResponse(latitude=latitude, longitude=longitude, temperature_c=cur.get("temperature_2m"), rainfall_mm=cur.get("precipitation"), rain_mm=rain, weather_code=wc, condition=cmap.get(wc, "Unknown"), flood_alert=rain >= 10.0)
 
-# ---------- ML CSV UPLOAD & READ ----------
 def parse_float(val):
-    if val is None or str(val).strip() == "":
-        return None
-    try:
-        return float(val)
-    except Exception:
-        return None
+    if val is None or str(val).strip() == "": return None
+    try: return float(val)
+    except Exception: return None
 
 @app.post("/ml/upload-priorities")
 async def upload_bin_priorities(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    content = await file.read()
-    text = content.decode("utf-8-sig", errors="ignore")
-    reader = csv.DictReader(io.StringIO(text))
-    latest_by_bin = {}
+    text_data = (await file.read()).decode("utf-8-sig", errors="ignore")
+    reader = csv.DictReader(io.StringIO(text_data))
+    latest = {}
     for row in reader:
-        bcode = (row.get("bin_id") or "").strip()
-        if not bcode:
-            continue
+        bc = (row.get("bin_id") or "").strip()
+        if not bc: continue
         ts = row.get("sensor_timestamp") or ""
-        if bcode not in latest_by_bin or ts >= (latest_by_bin[bcode].get("sensor_timestamp") or ""):
-            latest_by_bin[bcode] = row
-
-    created_or_updated = 0
-    for bcode, row in latest_by_bin.items():
-        digits = re.sub(r"\D", "", bcode)
-        bid = int(digits) if digits else (created_or_updated + 1)
-        db_bin = db.query(Bin).filter(Bin.id == bid).first()
-        if not db_bin:
-            lat = 19.076 + ((bid % 10) - 4.5) * 0.01
-            lon = 72.8777 + ((bid // 10) - 4.5) * 0.01
-            db_bin = Bin(
-                id=bid,
-                location=f"Zone Bin {bcode}",
-                latitude=round(lat, 6),
-                longitude=round(lon, 6),
-                status="active",
-            )
-            db.add(db_bin)
-
+        if bc not in latest or ts >= (latest[bc].get("sensor_timestamp") or ""): latest[bc] = row
+    count = 0
+    for bc, row in latest.items():
+        digits = re.sub(r"\D", "", bc); bid = int(digits) if digits else (count + 1)
+        b = db.query(Bin).filter(Bin.id == bid).first()
+        if not b:
+            b = Bin(id=bid, location=f"Zone Bin {bc}", latitude=round(19.076+((bid%10)-4.5)*0.01, 6), longitude=round(72.8777+((bid//10)-4.5)*0.01, 6), status="active")
+            db.add(b)
         fill = parse_float(row.get("fill_level_percent")) or parse_float(row.get("fill")) or 0
-        db_bin.fill_level = int(round(fill))
-        level = row.get("priority_level") or row.get("level")
-        if level:
-            db_bin.priority_level = level.strip().upper()
-
-        score = None
+        b.fill_level = int(round(fill))
+        lv = row.get("priority_level") or row.get("level")
+        if lv: b.priority_level = lv.strip().upper()
+        sc = None
         for k, v in row.items():
-            if not k:
-                continue
-            kl = k.lower()
-            if "priority_score" in kl or (kl == "score" or kl.endswith("_score")):
-                score = parse_float(v)
-                if score is not None:
-                    break
-        db_bin.priority_score = score if score is not None else float(fill)
-
-        overflow_p = None
+            if k and ("priority_score" in k.lower() or k.lower().endswith("score")):
+                sc = parse_float(v)
+                if sc is not None: break
+        b.priority_score = sc if sc is not None else float(fill)
         for k, v in row.items():
-            if not k:
-                continue
-            kl = k.lower()
-            if "overflow" in kl and ("prob" in kl or "risk" in kl):
-                overflow_p = parse_float(v)
-                break
-        if overflow_p is not None:
-            db_bin.overflow_probability = overflow_p
-        created_or_updated += 1
-
-    db.commit()
-    await manager.broadcast({"type": "priority_updated", "count": created_or_updated})
-    return {"message": "Bin priorities uploaded successfully", "bins_updated": created_or_updated}
+            if k and "overflow" in k.lower() and ("prob" in k.lower() or "risk" in k.lower()):
+                op = parse_float(v)
+                if op is not None: b.overflow_probability = op; break
+        count += 1
+    db.commit(); await manager.broadcast({"type": "priority_updated", "count": count})
+    return {"message": "Bin priorities uploaded", "bins_updated": count}
 
 @app.post("/ml/upload-waste-forecast")
 async def upload_waste_forecast(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    content = await file.read()
-    text = content.decode("utf-8-sig", errors="ignore")
-    reader = csv.DictReader(io.StringIO(text))
-    db.query(WardPrediction).delete()
-    db.commit()
+    text_data = (await file.read()).decode("utf-8-sig", errors="ignore")
+    reader = csv.DictReader(io.StringIO(text_data))
+    db.query(WardPrediction).delete(); db.commit()
     count = 0
     for row in reader:
-        if not row:
-            continue
-        raw_ward = row.get("ward_id") or row.get("ward") or ""
-        digits = re.sub(r"\D", "", str(raw_ward))
-        ward_id = int(digits) if digits else (count + 1)
-        ward_name = row.get("ward_name") or row.get("ward") or f"Ward {ward_id}"
-        forecast_date = (
-            row.get("forecast_date")
-            or row.get("date")
-            or row.get("sensor_timestamp")
-            or "2026-12-28"
-        )[:20]
-        waste = (
-            parse_float(row.get("predicted_waste_kg"))
-            or parse_float(row.get("waste_kg"))
-            or parse_float(row.get("forecast_waste_kg"))
-            or parse_float(row.get("priority_score"))
-            or 0.0
-        )
-        wp = WardPrediction(
-            ward_id=ward_id,
-            ward_name=str(ward_name),
-            forecast_date=str(forecast_date),
-            predicted_waste_kg=float(waste),
-        )
-        db.add(wp)
+        if not row: continue
+        raw = row.get("ward_id") or row.get("ward") or ""
+        digits = re.sub(r"\D", "", str(raw)); wid = int(digits) if digits else (count + 1)
+        wname = row.get("ward_name") or row.get("ward") or f"Ward {wid}"
+        fdate = (row.get("forecast_date") or row.get("date") or row.get("sensor_timestamp") or "2026-12-28")[:20]
+        waste = parse_float(row.get("predicted_waste_kg")) or parse_float(row.get("waste_kg")) or parse_float(row.get("forecast_waste_kg")) or parse_float(row.get("priority_score")) or 0.0
+        db.add(WardPrediction(ward_id=wid, ward_name=str(wname), forecast_date=str(fdate), predicted_waste_kg=float(waste)))
         count += 1
-    db.commit()
-    return {"message": "Ward predictions uploaded", "rows_imported": count}
+    db.commit(); return {"message": "Ward predictions uploaded", "rows_imported": count}
 
 @app.get("/ml/priorities")
 def get_priorities(db: Session = Depends(get_db)):
     bins = db.query(Bin).order_by(Bin.priority_score.desc().nullslast()).all()
-    return [
-        {
-            "bin_id": b.id,
-            "location": b.location,
-            "fill_level": b.fill_level,
-            "overflow_probability": b.overflow_probability,
-            "priority_score": b.priority_score,
-            "priority_level": b.priority_level,
-            "latitude": b.latitude,
-            "longitude": b.longitude,
-        }
-        for b in bins
-    ]
+    return [{"bin_id": b.id, "location": b.location, "fill_level": b.fill_level, "overflow_probability": b.overflow_probability,
+             "priority_score": b.priority_score, "priority_level": b.priority_level, "latitude": b.latitude, "longitude": b.longitude} for b in bins]
 
 @app.get("/ml/waste-forecast", response_model=list[WardPredictionOut])
 def get_waste_forecasts(ward_id: Optional[int] = None, db: Session = Depends(get_db)):
-    query = db.query(WardPrediction)
-    if ward_id is not None:
-        query = query.filter(WardPrediction.ward_id == ward_id)
-    return query.order_by(WardPrediction.forecast_date.asc()).all()
+    q = db.query(WardPrediction)
+    if ward_id is not None: q = q.filter(WardPrediction.ward_id == ward_id)
+    return q.order_by(WardPrediction.forecast_date.asc()).all()
 
 @app.get("/ml/days-to-full", response_model=list[DaysToFullOut])
 def get_all_days_to_full(db: Session = Depends(get_db)):
-    bins = db.query(Bin).all()
-    return [compute_days_to_full(db, b) for b in bins]
+    return [compute_days_to_full(db, b) for b in db.query(Bin).all()]
 
 @app.get("/ml/days-to-full/{bin_id}", response_model=DaysToFullOut)
 def get_bin_days_to_full(bin_id: int, db: Session = Depends(get_db)):
-    db_bin = db.query(Bin).filter(Bin.id == bin_id).first()
-    if not db_bin:
-        raise HTTPException(status_code=404, detail="Bin not found")
-    return compute_days_to_full(db, db_bin)
+    b = db.query(Bin).filter(Bin.id == bin_id).first()
+    if not b: raise HTTPException(status_code=404, detail="Bin not found")
+    return compute_days_to_full(db, b)
+
+@app.post("/ml/waste/predict")
+def predict_waste(req: WastePredictRequest, db: Session = Depends(get_db)):
+    model_path = ML_DIR / "best_waste_model.joblib"
+    if HAS_JOBLIB and model_path.exists():
+        try:
+            import pandas as pd
+            model = joblib.load(model_path)
+            dt = datetime.fromisoformat(req.forecast_date) if req.forecast_date else datetime.utcnow()
+            dow = req.day_of_week if req.day_of_week is not None else dt.weekday()
+            row = {"ward_id": req.ward_id, "day_of_week": dow, "is_weekend": req.is_weekend if req.is_weekend is not None else int(dow >= 5),
+                   "area_type": req.area_type or "residential", "population_census2011": req.population_census2011 or 100000.0,
+                   "population_density_census2011": req.population_density_census2011 or 20000.0}
+            if req.use_historical_features and req.previous_day_waste is not None and req.previous_7_day_avg is not None:
+                row["previous_day_waste"] = req.previous_day_waste
+                row["previous_7_day_avg"] = req.previous_7_day_avg
+            X = pd.DataFrame([row])
+            if hasattr(model, "feature_names_in_"):
+                for col in model.feature_names_in_:
+                    if col not in X.columns: X[col] = 0
+                X = X[list(model.feature_names_in_)]
+            pred = float(model.predict(X)[0])
+            return {"predicted_waste_kg": round(pred, 2), "ward_id": req.ward_id, "forecast_date": dt.strftime("%Y-%m-%d"),
+                    "model_used": "best_waste_model.joblib", "data_provenance": "synthetic_prototype"}
+        except Exception:
+            pass
+    wp = db.query(WardPrediction).filter(WardPrediction.ward_id == req.ward_id).order_by(WardPrediction.forecast_date.desc()).first()
+    pred = float(wp.predicted_waste_kg) if wp else round((req.population_census2011 or 100000.0) * 0.00035, 2)
+    return {"predicted_waste_kg": pred, "ward_id": req.ward_id, "forecast_date": req.forecast_date or datetime.utcnow().strftime("%Y-%m-%d"),
+            "model_used": "ward_predictions_db_or_rule_fallback", "data_provenance": "synthetic_prototype"}
+
+@app.post("/ml/overflow/predict")
+def predict_overflow(req: OverflowPredictRequest, db: Session = Depends(get_db)):
+    model_path = ML_DIR / "selected_overflow_model.joblib"
+    if HAS_JOBLIB and model_path.exists():
+        try:
+            import pandas as pd
+            model = joblib.load(model_path)
+            prev = req.previous_fill if req.previous_fill is not None else max(0.0, req.fill - 5.0)
+            row = {"fill": req.fill, "weight": req.weight or (req.fill*0.5), "capacity": req.capacity or 100.0,
+                   "previous_fill": prev, "fill_rate": req.fill_rate if req.fill_rate is not None else (req.fill - prev),
+                   "minutes_since_collection": req.minutes_since_collection if req.minutes_since_collection is not None else 120.0,
+                   "hour": req.hour if req.hour is not None else datetime.utcnow().hour,
+                   "waste_type": req.waste_type or "mixed",
+                   "weekday": req.weekday if req.weekday is not None else datetime.utcnow().weekday()}
+            X = pd.DataFrame([row])
+            if hasattr(model, "feature_names_in_"):
+                for col in model.feature_names_in_:
+                    if col not in X.columns: X[col] = 0
+                X = X[list(model.feature_names_in_)]
+            prob = float(model.predict_proba(X)[0][1]) if hasattr(model, "predict_proba") else float(model.predict(X)[0])
+            prob = max(0.0, min(1.0, prob))
+            lv = "CRITICAL" if prob >= 0.75 else "HIGH" if prob >= 0.5 else "MEDIUM" if prob >= 0.25 else "LOW"
+            return {"overflow_probability": round(prob, 4), "predicted_class": int(prob >= 0.5), "risk_level": lv,
+                    "horizon_minutes": 60, "model_used": "selected_overflow_model.joblib", "data_provenance": "inherited_simulated_labels"}
+        except Exception:
+            pass
+    fill_norm = max(0.0, min(1.0, req.fill / 100.0))
+    rate = req.fill_rate if req.fill_rate is not None else 8.0
+    prob = max(0.0, min(1.0, fill_norm*0.8 + min(rate/30.0, 0.35)*0.2))
+    lv = "CRITICAL" if prob >= 0.75 else "HIGH" if prob >= 0.5 else "MEDIUM" if prob >= 0.25 else "LOW"
+    return {"overflow_probability": round(prob, 4), "predicted_class": int(prob >= 0.5), "risk_level": lv,
+            "horizon_minutes": 60, "model_used": "rule_based_fallback", "data_provenance": "synthetic_prototype"}
+
+@app.post("/ml/priority/bin")
+def priority_bin(req: PriorityBinRequest):
+    parts = [(0.30, max(0.0, min(100.0, req.fill)))]
+    if req.overflow_probability is not None:
+        p = req.overflow_probability/100.0 if req.overflow_probability > 1.0 else req.overflow_probability
+        parts.append((0.30, max(0.0, min(100.0, p*100.0))))
+    if req.complaint_score is not None:
+        parts.append((0.10, max(0.0, min(100.0, req.complaint_score))))
+    tw = sum(w for w, _ in parts)
+    score = sum((w/tw)*v for w, v in parts)
+    return {"priority_score": round(score, 2), "priority_level": level_from_score(score), "reasons": {"weights_renormalized": True}}
+
+@app.post("/ml/priority/ward")
+def priority_ward(req: PriorityWardRequest):
+    ref = req.max_waste_reference or 300000.0
+    parts = [(0.20, max(0.0, min(100.0, (req.predicted_waste_kg/ref)*100.0)))]
+    if req.complaint_score is not None:
+        parts.append((0.10, max(0.0, min(100.0, req.complaint_score))))
+    if req.population_density_census2011 is not None:
+        parts.append((0.10, max(0.0, min(100.0, (req.population_density_census2011/50000.0)*100.0))))
+    tw = sum(w for w, _ in parts)
+    score = sum((w/tw)*v for w, v in parts)
+    return {"priority_score": round(score, 2), "priority_level": level_from_score(score)}
+
+@app.post("/ml/detection/predict")
+async def detect_waste_image(file: UploadFile = File(...), complaint_id: Optional[int] = Form(None), confidence: float = Form(0.25)):
+    content = await file.read()
+    exif_lat, exif_lon, taken_at = extract_exif_metadata(content)
+    detections = []
+    used_model = "experimental_fallback"
+    try:
+        from ultralytics import YOLO
+        yolo_path = ML_DIR / "best.pt"
+        if yolo_path.exists():
+            model = YOLO(str(yolo_path))
+            results = model.predict(source=content, conf=confidence, verbose=False)
+            for r in results:
+                for box in r.boxes:
+                    cls_id = int(box.cls[0])
+                    detections.append({"class_name": model.names.get(cls_id, f"class_{cls_id}"),
+                                       "confidence": round(float(box.conf[0]), 4),
+                                       "bbox": [round(float(x), 2) for x in box.xyxy[0].tolist()]})
+            used_model = "YOLO11n_best.pt"
+    except Exception:
+        pass
+    if not detections:
+        from PIL import Image
+        try:
+            w, h = Image.open(io.BytesIO(content)).size
+            detections.append({"class_name": "waste_pile_estimated", "confidence": 0.35, "bbox": [0, 0, w, h],
+                               "note": "Fallback detection (YOLO not loaded on Free instance)"})
+        except Exception:
+            detections.append({"class_name": "unknown_image", "confidence": 0.0, "bbox": [0, 0, 0, 0]})
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", file.filename or "detect.jpg")
+    saved_path = UPLOAD_DIR / f"{int(datetime.utcnow().timestamp())}_{safe_name}"
+    saved_path.write_bytes(content)
+    db = SessionLocal()
+    try:
+        for d in detections:
+            db.add(ImageDetection(complaint_id=complaint_id, class_name=d["class_name"], confidence=d.get("confidence"),
+                                  bbox_json=json.dumps(d.get("bbox", [])), image_url=f"/uploads/{saved_path.name}"))
+        db.commit()
+    finally:
+        db.close()
+    return {"detections": detections, "image_url": f"/uploads/{saved_path.name}", "exif_latitude": exif_lat,
+            "exif_longitude": exif_lon, "photo_taken_at": taken_at, "model_used": used_model,
+            "data_provenance": "experimental_16_image_TACO_subset"}
+
+@app.get("/ml/detections")
+def get_detections(complaint_id: Optional[int] = None, db: Session = Depends(get_db)):
+    q = db.query(ImageDetection)
+    if complaint_id is not None: q = q.filter(ImageDetection.complaint_id == complaint_id)
+    return [{"id": d.id, "complaint_id": d.complaint_id, "class_name": d.class_name, "confidence": d.confidence,
+             "bbox_json": d.bbox_json, "image_url": d.image_url, "created_at": d.created_at} for d in q.order_by(ImageDetection.created_at.desc()).all()]
+
+# ---------- ROUTE OPTIMIZATION ----------
+@app.post("/routes/optimize", response_model=List[RouteOut])
+async def optimize_routes(req: OptimizeRouteRequest, db: Session = Depends(get_db)):
+    ensure_demo_vehicles(db)
+    blocked = db.query(BlockedRoad).filter(BlockedRoad.active == True).all()
+    if req.blocked_lat is not None and req.blocked_lon is not None:
+        blocked.append(BlockedRoad(latitude=req.blocked_lat, longitude=req.blocked_lon, radius_km=req.blocked_radius_km, active=True))
+    def is_blocked(lat, lon):
+        return any(haversine_km(lat, lon, br.latitude, br.longitude) <= (br.radius_km or 0.5) for br in blocked)
+    cands = db.query(Bin).filter(Bin.fill_level >= req.min_fill_level).all()
+    if not cands: cands = db.query(Bin).order_by(Bin.fill_level.desc()).limit(req.max_bins).all()
+    cands = [b for b in cands if not is_blocked(b.latitude, b.longitude)]
+    cands.sort(key=lambda b: (priority_rank(b.priority_level), b.fill_level or 0, b.priority_score or 0), reverse=True)
+    cands = cands[:req.max_bins]
+    if not cands: raise HTTPException(status_code=400, detail="No accessible bins to route")
+    vq = db.query(Vehicle).filter(Vehicle.status.in_(["available", "on_route"]))
+    if req.vehicle_ids: vq = vq.filter(Vehicle.id.in_(req.vehicle_ids))
+    vehicles = vq.all()
+    if not vehicles: raise HTTPException(status_code=400, detail="No available vehicles")
+    for old in db.query(Route).filter(Route.status == "planned").all(): old.status = "archived"
+    db.commit()
+    remaining = list(cands); created = []
+    for v in vehicles:
+        if not remaining: break
+        cap = float(v.capacity_kg or 1000.0); load = float(v.current_load_kg or 0.0); assigned = []
+        for b in list(remaining):
+            bl = estimate_bin_load_kg(b)
+            if load + bl <= cap or not assigned:
+                assigned.append(b); load += bl; remaining.remove(b)
+            if len(assigned) >= 12: break
+        if not assigned: continue
+        vlat, vlon = (v.latitude if v.latitude is not None else 19.076), (v.longitude if v.longitude is not None else 72.8777)
+        ordered = optimize_stop_order(vlat, vlon, assigned, req.use_osrm)
+        route = Route(vehicle_id=v.id, status="planned", total_load_kg=load)
+        db.add(route); db.flush()
+        clat, clon, tdist, ttime = vlat, vlon, 0.0, 0.0
+        for idx, b in enumerate(ordered, start=1):
+            leg = road_distance_km(clat, clon, b.latitude, b.longitude, req.use_osrm)
+            lt = (leg/25.0)*60.0 + 2.0; tdist += leg; ttime += lt
+            db.add(RouteStop(route_id=route.id, bin_id=b.id, stop_order=idx,
+                priority_level=b.priority_level or level_from_score(float(b.fill_level or 0)),
+                estimated_arrival_min=round(ttime, 1), distance_from_prev_km=round(leg, 3), status="pending"))
+            clat, clon = b.latitude, b.longitude
+        route.total_distance_km = round(tdist, 2); route.estimated_time_min = round(ttime, 1)
+        v.status = "on_route"; db.commit(); db.refresh(route)
+        created.append(serialize_route(route, db))
+    await manager.broadcast({"type": "route_optimized", "routes": [r.route_id for r in created], "bins_routed": sum(r.stops_count for r in created)})
+    return created
+
+@app.get("/routes", response_model=List[RouteOut])
+def get_routes(status: Optional[str] = None, db: Session = Depends(get_db)):
+    q = db.query(Route)
+    if status: q = q.filter(Route.status == status)
+    return [serialize_route(r, db) for r in q.order_by(Route.id.desc()).all()]
+
+@app.get("/routes/{vehicle_id}", response_model=RouteOut)
+def get_vehicle_route(vehicle_id: int, db: Session = Depends(get_db)):
+    r = db.query(Route).filter(Route.vehicle_id == vehicle_id).order_by(Route.id.desc()).first()
+    if not r: raise HTTPException(status_code=404, detail="No route found")
+    return serialize_route(r, db)
+
+@app.patch("/routes/stops/{stop_id}/complete")
+async def complete_stop(stop_id: int, db: Session = Depends(get_db)):
+    st = db.query(RouteStop).filter(RouteStop.id == stop_id).first()
+    if not st: raise HTTPException(status_code=404, detail="Stop not found")
+    st.status = "completed"
+    b = db.query(Bin).filter(Bin.id == st.bin_id).first()
+    if b: b.fill_level = 0
+    db.commit()
+    await manager.broadcast({"type": "route_stop_completed", "stop_id": stop_id, "bin_id": st.bin_id})
+    return {"message": "Stop completed", "stop_id": stop_id, "bin_id": st.bin_id}
+
+@app.post("/routes/recalculate")
+async def recalculate_routes(req: RecalculateRouteRequest, db: Session = Depends(get_db)):
+    reassigned = 0
+    if req.vehicle_id:
+        v = db.query(Vehicle).filter(Vehicle.id == req.vehicle_id).first()
+        if v:
+            v.status = "breakdown" if req.reason == "breakdown" else "available"
+            db.commit()
+        old_route = db.query(Route).filter(Route.vehicle_id == req.vehicle_id, Route.status == "planned").order_by(Route.id.desc()).first()
+        if old_route and req.reason == "breakdown":
+            pending = [s for s in old_route.stops if s.status == "pending"]
+            other = db.query(Vehicle).filter(Vehicle.id != req.vehicle_id, Vehicle.status == "available").first()
+            if other and pending:
+                bins_list = [db.query(Bin).filter(Bin.id == s.bin_id).first() for s in pending]
+                bins_list = [b for b in bins_list if b]
+                nr = Route(vehicle_id=other.id, status="planned", total_load_kg=sum(estimate_bin_load_kg(b) for b in bins_list))
+                db.add(nr); db.flush()
+                ordered = optimize_stop_order(other.latitude or 19.076, other.longitude or 72.8777, bins_list)
+                clat, clon, td, tt = (other.latitude or 19.076), (other.longitude or 72.8777), 0.0, 0.0
+                for idx, b in enumerate(ordered, start=1):
+                    leg = road_distance_km(clat, clon, b.latitude, b.longitude)
+                    tt += (leg/25.0)*60.0 + 2.0; td += leg
+                    db.add(RouteStop(route_id=nr.id, bin_id=b.id, stop_order=idx, priority_level=b.priority_level,
+                                     estimated_arrival_min=round(tt, 1), distance_from_prev_km=round(leg, 3), status="pending"))
+                    clat, clon = b.latitude, b.longitude
+                nr.total_distance_km = round(td, 2); nr.estimated_time_min = round(tt, 1)
+                for s in pending: s.status = "reassigned"
+                old_route.status = "cancelled_breakdown"; other.status = "on_route"
+                reassigned = len(pending); db.commit()
+                await manager.broadcast({"type": "route_recalculated", "reason": "breakdown", "reassigned_stops": reassigned, "new_route_id": nr.id})
+                return {"message": "Route recalculated after breakdown", "reassigned_stops": reassigned, "new_route_id": nr.id}
+    if req.blocked_road_id:
+        br = db.query(BlockedRoad).filter(BlockedRoad.id == req.blocked_road_id).first()
+        if br: br.active = True; db.commit()
+    await manager.broadcast({"type": "route_recalculated", "reason": req.reason})
+    return {"message": f"Recalculation triggered ({req.reason})", "reassigned_stops": reassigned}
+
+@app.post("/routes/compare", response_model=RouteCompareOut)
+def compare_routes(req: OptimizeRouteRequest, db: Session = Depends(get_db)):
+    cands = db.query(Bin).filter(Bin.fill_level >= req.min_fill_level).order_by(Bin.id.asc()).limit(req.max_bins).all()
+    if not cands: cands = db.query(Bin).order_by(Bin.fill_level.desc()).limit(min(15, req.max_bins)).all()
+    if not cands: raise HTTPException(status_code=400, detail="No bins available")
+    slat, slon = 19.076, 72.8777
+    fixed_order = sorted(cands, key=lambda b: b.id)
+    clat, clon, fdist = slat, slon, 0.0
+    for b in fixed_order:
+        fdist += haversine_km(clat, clon, b.latitude, b.longitude)*1.25; clat, clon = b.latitude, b.longitude
+    opt_order = optimize_stop_order(slat, slon, cands, req.use_osrm)
+    clat, clon, odist = slat, slon, 0.0
+    for b in opt_order:
+        odist += haversine_km(clat, clon, b.latitude, b.longitude)*1.25; clat, clon = b.latitude, b.longitude
+    ftime = (fdist/25.0)*60.0 + 2.0*len(cands); otime = (odist/25.0)*60.0 + 2.0*len(cands)
+    sd = max(0.0, fdist-odist); sp = (sd/fdist*100.0) if fdist > 0 else 0.0
+    fl = sd*0.25
+    return RouteCompareOut(bins_served=len(cands), fixed_route_distance_km=round(fdist, 2), optimized_route_distance_km=round(odist, 2),
+        distance_saved_km=round(sd, 2), distance_saved_percent=round(sp, 2), fixed_time_min=round(ftime, 1),
+        optimized_time_min=round(otime, 1), time_saved_min=round(max(0.0, ftime-otime), 1),
+        fuel_saved_liters=round(fl, 2), cost_saved_inr=round(fl*90.0, 2), co2_saved_kg=round(fl*2.68, 2))
+
+# ---------- GIS & BLOCKED ROADS ----------
+@app.post("/gis/blocked-roads")
+def add_blocked_road(br: BlockedRoadCreate, db: Session = Depends(get_db)):
+    row = BlockedRoad(**br.model_dump()); db.add(row); db.commit(); db.refresh(row)
+    return {"id": row.id, "label": row.label, "latitude": row.latitude, "longitude": row.longitude, "radius_km": row.radius_km, "reason": row.reason, "active": row.active}
+
+@app.get("/gis/blocked-roads")
+def list_blocked_roads(db: Session = Depends(get_db)):
+    rows = db.query(BlockedRoad).filter(BlockedRoad.active == True).all()
+    return [{"id": r.id, "label": r.label, "latitude": r.latitude, "longitude": r.longitude, "radius_km": r.radius_km, "reason": r.reason} for r in rows]
+
+@app.delete("/gis/blocked-roads/{road_id}")
+def delete_blocked_road(road_id: int, db: Session = Depends(get_db)):
+    r = db.query(BlockedRoad).filter(BlockedRoad.id == road_id).first()
+    if not r: raise HTTPException(status_code=404, detail="Blocked road not found")
+    r.active = False; db.commit()
+    return {"message": "Blocked road deactivated", "id": road_id}
+
+@app.post("/gis/sync-geom")
+def sync_geom(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("UPDATE bins SET geom = ST_SetSRID(ST_MakePoint(longitude, latitude), 4326)::geography WHERE geom IS NULL"))
+        db.execute(text("UPDATE vehicles SET geom = ST_SetSRID(ST_MakePoint(longitude, latitude), 4326)::geography WHERE geom IS NULL AND latitude IS NOT NULL"))
+        db.commit(); return {"message": "PostGIS geom synced"}
+    except Exception as e:
+        db.rollback(); return {"message": "PostGIS sync skipped", "detail": str(e)}
+
+@app.get("/gis/nearby-bins")
+def nearby_bins(latitude: float = Query(19.076), longitude: float = Query(72.8777), radius_km: float = Query(2.0), db: Session = Depends(get_db)):
+    try:
+        sql = text("SELECT id, location, latitude, longitude, fill_level, priority_level FROM bins WHERE geom IS NOT NULL AND ST_DWithin(geom, ST_SetSRID(ST_MakePoint(:lon, :lat), 4326)::geography, :r)")
+        rows = db.execute(sql, {"lat": latitude, "lon": longitude, "r": radius_km*1000.0}).fetchall()
+        if rows:
+            return [{"id": r[0], "location": r[1], "latitude": r[2], "longitude": r[3], "fill_level": r[4], "priority_level": r[5]} for r in rows]
+    except Exception:
+        db.rollback()
+    res = []
+    for b in db.query(Bin).all():
+        d = haversine_km(latitude, longitude, b.latitude, b.longitude)
+        if d <= radius_km:
+            res.append({"id": b.id, "location": b.location, "latitude": b.latitude, "longitude": b.longitude,
+                        "fill_level": b.fill_level, "priority_level": b.priority_level, "distance_km": round(d, 3)})
+    res.sort(key=lambda x: x["distance_km"]); return res
+
+@app.get("/gis/hotspots")
+def gis_hotspots(db: Session = Depends(get_db)):
+    critical = db.query(Bin).filter(Bin.fill_level >= 80).all()
+    hotspots = [{"bin_id": b.id, "location": b.location, "latitude": b.latitude, "longitude": b.longitude,
+                "fill_level": b.fill_level, "priority_level": b.priority_level, "priority_score": b.priority_score} for b in critical]
+    pending = db.query(Complaint).filter(Complaint.status == "pending").all()
+    comp_out = [{"complaint_id": c.id, "category": c.category, "latitude": c.latitude, "longitude": c.longitude, "area_verified": c.area_verified} for c in pending]
+    return {"critical_bin_count": len(hotspots), "critical_bins": hotspots[:50], "pending_complaints": comp_out[:50]}
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8001)
