@@ -10,4 +10,6 @@ python-multipart
 Pillow
 joblib
 numpy
+pandas
 scikit-learn
+onnxruntime
