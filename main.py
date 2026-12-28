@@ -1079,50 +1079,263 @@ def priority_ward(req: PriorityWardRequest):
     score = sum((w/tw)*v for w, v in parts)
     return {"priority_score": round(score, 2), "priority_level": level_from_score(score)}
 
+# ---------- GARBAGE PILE DETECTION (ONNX YOLO + CV FALLBACK) ----------
+def analyze_garbage_pile_cv(file_bytes: bytes) -> dict:
+    try:
+        from PIL import Image
+        import numpy as np
+
+        img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+        orig_w, orig_h = img.size
+        img_small = img.resize((224, 224))
+        arr = np.asarray(img_small, dtype=np.float32) / 255.0
+
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        gray = 0.299 * r + 0.587 * g + 0.114 * b
+        overall_std = float(np.std(gray))
+
+        if overall_std < 0.02:
+            return {
+                "garbage_pile_detected": False,
+                "garbage_pile_score": 0.02,
+                "severity": "NONE",
+                "detections": [],
+                "features": {"overall_std": round(overall_std, 4), "note": "Blank or uniform image"}
+            }
+
+        gx = np.abs(np.diff(gray, axis=1)).mean()
+        gy = np.abs(np.diff(gray, axis=0)).mean()
+        edge_density = float(gx + gy)
+
+        blocks = gray.reshape(14, 16, 14, 16).transpose(0, 2, 1, 3).reshape(14 * 14, 16 * 16)
+        block_std = float(np.mean(np.std(blocks, axis=1)))
+
+        max_c = np.maximum(np.maximum(r, g), b)
+        min_c = np.minimum(np.minimum(r, g), b)
+        sat = max_c - min_c
+
+        clean_sky = (b > r + 0.12) & (b > 0.45) & (sat > 0.08)
+        clean_grass = (g > r + 0.06) & (g > b + 0.06) & (g > 0.25)
+        dark_waste = (gray < 0.32)
+        brown_waste = (r > g) & (g > b) & ((r - b) > 0.08) & (r < 0.78)
+        gray_waste = (sat < 0.12) & (gray > 0.12) & (gray < 0.75)
+
+        waste_mask = (dark_waste | brown_waste | gray_waste) & (~clean_sky) & (~clean_grass)
+        waste_color_ratio = float(np.mean(waste_mask))
+        clean_ratio = float(np.mean(clean_sky | clean_grass))
+
+        edge_norm = min(1.0, edge_density / 0.11)
+        texture_norm = min(1.0, block_std / 0.22)
+        waste_norm = min(1.0, waste_color_ratio / 0.55)
+        clean_penalty = 0.25 * clean_ratio
+
+        score = max(0.0, min(1.0, 0.30 * edge_norm + 0.30 * texture_norm + 0.40 * waste_norm - clean_penalty))
+        detected = score >= 0.45
+        severity = "HIGH" if score >= 0.72 else "MEDIUM" if score >= 0.45 else "LOW" if score >= 0.25 else "NONE"
+
+        detections = []
+        if detected:
+            label = "garbage_pile"
+            if edge_density > 0.07 and waste_color_ratio > 0.25 and not (waste_color_ratio > 0.35 and block_std > 0.14):
+                label = "scattered_litter"
+            detections.append({
+                "class_name": label,
+                "confidence": round(score, 4),
+                "bbox": [0, 0, orig_w, orig_h]
+            })
+            if score >= 0.72:
+                detections.append({
+                    "class_name": "overflowing_waste_area",
+                    "confidence": round(min(1.0, score * 0.95), 4),
+                    "bbox": [0, 0, orig_w, orig_h]
+                })
+
+        return {
+            "garbage_pile_detected": detected,
+            "garbage_pile_score": round(score, 4),
+            "severity": severity,
+            "detections": detections,
+            "features": {
+                "edge_density": round(edge_density, 4),
+                "block_std": round(block_std, 4),
+                "waste_color_ratio": round(waste_color_ratio, 4),
+                "clean_ratio": round(clean_ratio, 4),
+                "overall_std": round(overall_std, 4)
+            }
+        }
+    except Exception as e:
+        return {
+            "garbage_pile_detected": False,
+            "garbage_pile_score": 0.0,
+            "severity": "UNKNOWN",
+            "detections": [],
+            "features": {"error": str(e)}
+        }
+
+
+def try_yolo_onnx_detect(file_bytes: bytes, confidence: float = 0.25) -> Optional[list]:
+    onnx_path = ML_DIR / "best.onnx"
+    if not onnx_path.exists():
+        return None
+    try:
+        import onnxruntime as ort
+        import numpy as np
+        from PIL import Image
+
+        sess_options = ort.SessionOptions()
+        sess_options.intra_op_num_threads = 1
+        sess_options.inter_op_num_threads = 1
+        sess_options.enable_cpu_mem_arena = False
+        sess_options.enable_mem_pattern = False
+        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+
+        session = ort.InferenceSession(
+            str(onnx_path),
+            sess_options=sess_options,
+            providers=["CPUExecutionProvider"]
+        )
+
+        input_meta = session.get_inputs()[0]
+        input_name = input_meta.name
+        input_shape = input_meta.shape
+        imgsz = 416
+        if len(input_shape) >= 4 and isinstance(input_shape[2], int):
+            imgsz = int(input_shape[2])
+
+        img = Image.open(io.BytesIO(file_bytes)).convert("RGB")
+        orig_w, orig_h = img.size
+        img_resized = img.resize((imgsz, imgsz))
+        arr = np.asarray(img_resized, dtype=np.float32) / 255.0
+        arr = np.transpose(arr, (2, 0, 1))[None, ...]
+
+        outputs = session.run(None, {input_name: arr})
+        pred = outputs[0][0]
+        if pred.shape[0] < pred.shape[1]:
+            pred = pred.T
+
+        boxes = []
+        scores = []
+        for row in pred:
+            cx, cy, w, h = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+            cls_scores = row[4:]
+            cls_id = int(np.argmax(cls_scores))
+            conf = float(cls_scores[cls_id])
+            if conf >= confidence:
+                x1 = (cx - w / 2) * (orig_w / imgsz)
+                y1 = (cy - h / 2) * (orig_h / imgsz)
+                x2 = (cx + w / 2) * (orig_w / imgsz)
+                y2 = (cy + h / 2) * (orig_h / imgsz)
+                boxes.append([x1, y1, x2, y2])
+                scores.append((cls_id, conf))
+
+        if not boxes:
+            return []
+
+        boxes_np = np.array(boxes)
+        order = np.argsort([s[1] for s in scores])[::-1]
+        keep = []
+        while len(order) > 0:
+            i = order[0]
+            keep.append(i)
+            if len(order) == 1:
+                break
+            xx1 = np.maximum(boxes_np[i][0], boxes_np[order[1:], 0])
+            yy1 = np.maximum(boxes_np[i][1], boxes_np[order[1:], 1])
+            xx2 = np.minimum(boxes_np[i][2], boxes_np[order[1:], 2])
+            yy2 = np.minimum(boxes_np[i][3], boxes_np[order[1:], 3])
+            inter = np.maximum(0, xx2 - xx1) * np.maximum(0, yy2 - yy1)
+            area_i = (boxes_np[i][2] - boxes_np[i][0]) * (boxes_np[i][3] - boxes_np[i][1])
+            area_o = (boxes_np[order[1:], 2] - boxes_np[order[1:], 0]) * (boxes_np[order[1:], 3] - boxes_np[order[1:], 1])
+            iou = inter / (area_i + area_o - inter + 1e-6)
+            order = order[1:][iou < 0.45]
+
+        detections = []
+        for i in keep:
+            cls_id, conf = scores[i]
+            detections.append({
+                "class_name": f"waste_class_{cls_id}",
+                "confidence": round(conf, 4),
+                "bbox": [round(float(x), 2) for x in boxes[i]]
+            })
+        return detections
+    except Exception as e:
+        print(f"ONNX detection skipped/error: {e}")
+        return None
+
+
 @app.post("/ml/detection/predict")
-async def detect_waste_image(file: UploadFile = File(...), complaint_id: Optional[int] = Form(None), confidence: float = Form(0.25)):
+async def detect_waste_image(
+    file: UploadFile = File(...),
+    complaint_id: Optional[int] = Form(None),
+    confidence: float = Form(0.25)
+):
     content = await file.read()
     exif_lat, exif_lon, taken_at = extract_exif_metadata(content)
-    detections = []
-    used_model = "experimental_fallback"
-    try:
-        from ultralytics import YOLO
-        yolo_path = ML_DIR / "best.pt"
-        if yolo_path.exists():
-            model = YOLO(str(yolo_path))
-            results = model.predict(source=content, conf=confidence, verbose=False)
-            for r in results:
-                for box in r.boxes:
-                    cls_id = int(box.cls[0])
-                    detections.append({"class_name": model.names.get(cls_id, f"class_{cls_id}"),
-                                       "confidence": round(float(box.conf[0]), 4),
-                                       "bbox": [round(float(x), 2) for x in box.xyxy[0].tolist()]})
-            used_model = "YOLO11n_best.pt"
-    except Exception:
-        pass
-    if not detections:
-        from PIL import Image
-        try:
-            w, h = Image.open(io.BytesIO(content)).size
-            detections.append({"class_name": "waste_pile_estimated", "confidence": 0.35, "bbox": [0, 0, w, h],
-                               "note": "Fallback detection (YOLO not loaded on Free instance)"})
-        except Exception:
-            detections.append({"class_name": "unknown_image", "confidence": 0.0, "bbox": [0, 0, 0, 0]})
+
+    used_model = "cv_garbage_pile_analyzer"
+    detections = try_yolo_onnx_detect(content, confidence)
+
+    if detections is not None and len(detections) > 0:
+        used_model = "YOLO11n_best.onnx"
+        garbage_pile_detected = True
+        pile_score = max(d["confidence"] for d in detections)
+        severity = "HIGH" if pile_score >= 0.7 else "MEDIUM"
+        features = {}
+    else:
+        cv_res = analyze_garbage_pile_cv(content)
+        detections = cv_res["detections"]
+        garbage_pile_detected = cv_res["garbage_pile_detected"]
+        pile_score = cv_res["garbage_pile_score"]
+        severity = cv_res["severity"]
+        features = cv_res["features"]
+
     safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", file.filename or "detect.jpg")
     saved_path = UPLOAD_DIR / f"{int(datetime.utcnow().timestamp())}_{safe_name}"
     saved_path.write_bytes(content)
+
     db = SessionLocal()
     try:
-        for d in detections:
-            db.add(ImageDetection(complaint_id=complaint_id, class_name=d["class_name"], confidence=d.get("confidence"),
-                                  bbox_json=json.dumps(d.get("bbox", [])), image_url=f"/uploads/{saved_path.name}"))
+        if detections:
+            for d in detections:
+                db.add(ImageDetection(
+                    complaint_id=complaint_id,
+                    class_name=d["class_name"],
+                    confidence=d.get("confidence"),
+                    bbox_json=json.dumps(d.get("bbox", [])),
+                    image_url=f"/uploads/{saved_path.name}"
+                ))
+        else:
+            db.add(ImageDetection(
+                complaint_id=complaint_id,
+                class_name="no_garbage_detected",
+                confidence=round(pile_score, 4),
+                bbox_json="[]",
+                image_url=f"/uploads/{saved_path.name}"
+            ))
         db.commit()
     finally:
         db.close()
-    return {"detections": detections, "image_url": f"/uploads/{saved_path.name}", "exif_latitude": exif_lat,
-            "exif_longitude": exif_lon, "photo_taken_at": taken_at, "model_used": used_model,
-            "data_provenance": "experimental_16_image_TACO_subset"}
 
+    await manager.broadcast({
+        "type": "image_detection",
+        "complaint_id": complaint_id,
+        "garbage_pile_detected": garbage_pile_detected,
+        "score": pile_score
+    })
+
+    return {
+        "garbage_pile_detected": garbage_pile_detected,
+        "garbage_pile_score": round(float(pile_score), 4),
+        "severity": severity,
+        "detections": detections,
+        "features": features,
+        "image_url": f"/uploads/{saved_path.name}",
+        "exif_latitude": exif_lat,
+        "exif_longitude": exif_lon,
+        "photo_taken_at": taken_at,
+        "model_used": used_model,
+        "data_provenance": "experimental_prototype"
+    }
 @app.get("/ml/detections")
 def get_detections(complaint_id: Optional[int] = None, db: Session = Depends(get_db)):
     q = db.query(ImageDetection)
