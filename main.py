@@ -1,7 +1,10 @@
 import os
+import io
+import csv
+import re
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import create_engine, Column, Integer, Float, String, ForeignKey, DateTime, Text, func
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session, relationship
@@ -33,6 +36,9 @@ class Bin(Base):
     longitude = Column(Float, nullable=False)
     fill_level = Column(Integer, default=0)
     status = Column(String, default="active")
+    overflow_probability = Column(Float, nullable=True)
+    priority_score = Column(Float, nullable=True)
+    priority_level = Column(String, nullable=True)
     readings = relationship("SensorReading", back_populates="bin")
 
 class SensorReading(Base):
@@ -77,6 +83,25 @@ class CollectionRecord(Base):
     distance_km = Column(Float, default=0.0)
     collected_at = Column(DateTime, default=datetime.utcnow)
 
+class WardPrediction(Base):
+    __tablename__ = "ward_predictions"
+    id = Column(Integer, primary_key=True, index=True)
+    ward_id = Column(Integer, nullable=False)
+    ward_name = Column(String, nullable=True)
+    forecast_date = Column(String, nullable=False)
+    predicted_waste_kg = Column(Float, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+class ImageDetection(Base):
+    __tablename__ = "image_detections"
+    id = Column(Integer, primary_key=True, index=True)
+    complaint_id = Column(Integer, nullable=True)
+    class_name = Column(String, nullable=False)
+    confidence = Column(Float, nullable=True)
+    bbox_json = Column(Text, nullable=True)
+    image_url = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
 Base.metadata.create_all(bind=engine)
 
 # ---------- SCHEMAS ----------
@@ -87,8 +112,16 @@ class BinCreate(BaseModel):
     fill_level: int = 0
     status: str = "active"
 
-class BinOut(BinCreate):
+class BinOut(BaseModel):
     id: int
+    location: str
+    latitude: float
+    longitude: float
+    fill_level: int
+    status: str
+    overflow_probability: Optional[float] = None
+    priority_score: Optional[float] = None
+    priority_level: Optional[str] = None
     model_config = {"from_attributes": True}
 
 class FillUpdate(BaseModel):
@@ -189,6 +222,15 @@ class FuelAnalytics(BaseModel):
     estimated_fuel_cost_inr: float
     estimated_co2_kg: float
 
+class WardPredictionOut(BaseModel):
+    id: int
+    ward_id: int
+    ward_name: Optional[str]
+    forecast_date: str
+    predicted_waste_kg: float
+    created_at: datetime
+    model_config = {"from_attributes": True}
+
 # ---------- WEBSOCKET MANAGER ----------
 class ConnectionManager:
     def __init__(self):
@@ -213,7 +255,6 @@ manager = ConnectionManager()
 
 app = FastAPI()
 
-# CORS for frontend
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -496,6 +537,160 @@ async def get_weather(latitude: float = 19.076, longitude: float = 72.8777):
         condition=condition,
         flood_alert=rainfall >= 10.0,
     )
+
+# ---------- ML CSV UPLOAD ENDPOINTS ----------
+def parse_float(val):
+    if val is None or str(val).strip() == "":
+        return None
+    try:
+        return float(val)
+    except Exception:
+        return None
+
+@app.post("/ml/upload-priorities")
+async def upload_bin_priorities(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    content = await file.read()
+    text = content.decode("utf-8-sig", errors="ignore")
+    reader = csv.DictReader(io.StringIO(text))
+
+    latest_by_bin = {}
+    for row in reader:
+        bcode = (row.get("bin_id") or "").strip()
+        if not bcode:
+            continue
+        ts = row.get("sensor_timestamp") or ""
+        if bcode not in latest_by_bin or ts >= (latest_by_bin[bcode].get("sensor_timestamp") or ""):
+            latest_by_bin[bcode] = row
+
+    created_or_updated = 0
+    for bcode, row in latest_by_bin.items():
+        digits = re.sub(r"\D", "", bcode)
+        bid = int(digits) if digits else (created_or_updated + 1)
+
+        db_bin = db.query(Bin).filter(Bin.id == bid).first()
+        if not db_bin:
+            # Generate deterministic Mumbai-area map coordinates
+            lat = 19.076 + ((bid % 10) - 4.5) * 0.01
+            lon = 72.8777 + ((bid // 10) - 4.5) * 0.01
+            db_bin = Bin(
+                id=bid,
+                location=f"Zone Bin {bcode}",
+                latitude=round(lat, 6),
+                longitude=round(lon, 6),
+                status="active",
+            )
+            db.add(db_bin)
+
+        fill = parse_float(row.get("fill_level_percent")) or parse_float(row.get("fill")) or 0
+        db_bin.fill_level = int(round(fill))
+
+        level = row.get("priority_level") or row.get("level")
+        if level:
+            db_bin.priority_level = level.strip().upper()
+
+        # Find priority score column dynamically
+        score = None
+        for k, v in row.items():
+            if not k:
+                continue
+            kl = k.lower()
+            if "priority_score" in kl or (kl == "score" or kl.endswith("_score")):
+                score = parse_float(v)
+                if score is not None:
+                    break
+        if score is not None:
+            db_bin.priority_score = score
+        else:
+            db_bin.priority_score = float(fill)
+
+        # Find overflow probability column dynamically
+        overflow_p = None
+        for k, v in row.items():
+            if not k:
+                continue
+            kl = k.lower()
+            if "overflow" in kl and ("prob" in kl or "risk" in kl):
+                overflow_p = parse_float(v)
+                break
+        if overflow_p is not None:
+            db_bin.overflow_probability = overflow_p
+
+        created_or_updated += 1
+
+    db.commit()
+    await manager.broadcast({"type": "priority_updated", "count": created_or_updated})
+    return {
+        "message": "Bin priorities uploaded successfully",
+        "bins_updated": created_or_updated,
+    }
+
+@app.post("/ml/upload-waste-forecast")
+async def upload_waste_forecast(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    content = await file.read()
+    text = content.decode("utf-8-sig", errors="ignore")
+    reader = csv.DictReader(io.StringIO(text))
+
+    db.query(WardPrediction).delete()
+    db.commit()
+
+    count = 0
+    for row in reader:
+        if not row:
+            continue
+        raw_ward = row.get("ward_id") or row.get("ward") or ""
+        digits = re.sub(r"\D", "", str(raw_ward))
+        ward_id = int(digits) if digits else (count + 1)
+        ward_name = row.get("ward_name") or row.get("ward") or f"Ward {ward_id}"
+        forecast_date = (
+            row.get("forecast_date")
+            or row.get("date")
+            or row.get("sensor_timestamp")
+            or "2026-12-28"
+        )[:20]
+
+        waste = (
+            parse_float(row.get("predicted_waste_kg"))
+            or parse_float(row.get("waste_kg"))
+            or parse_float(row.get("forecast_waste_kg"))
+            or parse_float(row.get("priority_score"))
+            or 0.0
+        )
+
+        wp = WardPrediction(
+            ward_id=ward_id,
+            ward_name=str(ward_name),
+            forecast_date=str(forecast_date),
+            predicted_waste_kg=float(waste),
+        )
+        db.add(wp)
+        count += 1
+
+    db.commit()
+    return {"message": "Ward predictions uploaded", "rows_imported": count}
+
+@app.get("/ml/priorities")
+def get_priorities(db: Session = Depends(get_db)):
+    bins = db.query(Bin).order_by(Bin.priority_score.desc().nullslast()).all()
+    return [
+        {
+            "bin_id": b.id,
+            "location": b.location,
+            "fill_level": b.fill_level,
+            "overflow_probability": b.overflow_probability,
+            "priority_score": b.priority_score,
+            "priority_level": b.priority_level,
+            "latitude": b.latitude,
+            "longitude": b.longitude,
+        }
+        for b in bins
+    ]
+
+@app.get("/ml/waste-forecast", response_model=list[WardPredictionOut])
+def get_waste_forecasts(ward_id: Optional[int] = None, db: Session = Depends(get_db)):
+    query = db.query(WardPrediction)
+    if ward_id is not None:
+        query = query.filter(WardPrediction.ward_id == ward_id)
+    return query.order_by(WardPrediction.forecast_date.asc()).all()
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8001)
